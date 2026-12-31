@@ -7,6 +7,7 @@ import {
   Info,
   Pause,
   Play,
+  Share2,
   Trash2,
   X,
   ZoomIn,
@@ -14,8 +15,16 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input, Label, Textarea } from "@/components/ui/input";
 import { apiRequest, ApiError } from "@/lib/api";
+import { shareMediaItems } from "@/lib/shareMedia";
 import type { MediaItem } from "@/lib/types";
 import { cn, formatBytes } from "@/lib/utils";
 
@@ -42,6 +51,8 @@ export function MediaViewerModal({
   const [zoomed, setZoomed] = useState(false);
   const [slideshow, setSlideshow] = useState(initialSlideshow);
   const [saving, setSaving] = useState(false);
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   const item = currentIndex !== null ? items[currentIndex] : null;
 
@@ -127,13 +138,19 @@ export function MediaViewerModal({
     }
   };
 
-  const moveToTrash = async () => {
+  const deleteItem = async (permanent: boolean) => {
+    setDeleting(true);
     try {
-      await apiRequest(`/media/${item.id}`, { method: "DELETE" });
-      toast.success("Moved to Trash.");
+      await apiRequest(`/media/${item.id}${permanent ? "?permanent=true" : ""}`, {
+        method: "DELETE",
+      });
+      toast.success(permanent ? "Permanently deleted." : "Moved to Trash.");
+      setDeleteDialogOpen(false);
       onTrashed(item.id);
     } catch (err) {
       toast.error(err instanceof ApiError ? err.message : "Could not delete item.");
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -143,7 +160,7 @@ export function MediaViewerModal({
   return (
     <div className="fixed inset-0 z-50 bg-[#080808]/96 text-[#F5F5F5] flex flex-col">
       {/* Top Toolbar */}
-      <div className="h-14 px-4 border-b border-white/10 flex items-center justify-between gap-4 shrink-0">
+      <div className="min-h-14 pt-[env(safe-area-inset-top)] px-4 border-b border-white/10 flex items-center justify-between gap-4 shrink-0">
         <div className="min-w-0">
           <p className="text-sm font-medium truncate">{item.caption || item.original_filename}</p>
           <p className="text-[11px] text-white/55">
@@ -178,6 +195,14 @@ export function MediaViewerModal({
           >
             <Heart className={cn("h-4.5 w-4.5", item.is_favorite && "fill-[#E07A70] text-[#E07A70]")} />
           </button>
+          <button
+            onClick={() => void shareMediaItems([item])}
+            className="p-2 rounded-lg hover:bg-white/10 transition-colors cursor-pointer"
+            title="Share"
+            aria-label="Share"
+          >
+            <Share2 className="h-4.5 w-4.5" />
+          </button>
           <a
             href={item.download_url}
             download={item.original_filename}
@@ -194,9 +219,10 @@ export function MediaViewerModal({
             <Info className="h-4.5 w-4.5" />
           </button>
           <button
-            onClick={moveToTrash}
+            onClick={() => setDeleteDialogOpen(true)}
             className="p-2 rounded-lg hover:bg-red-500/20 text-white/80 hover:text-red-300 transition-colors cursor-pointer"
-            title="Move to trash"
+            title="Delete"
+            aria-label="Delete"
           >
             <Trash2 className="h-4.5 w-4.5" />
           </button>
@@ -229,7 +255,7 @@ export function MediaViewerModal({
               src={item.original_url}
               controls
               playsInline
-              preload="metadata"
+              preload="auto"
               poster={item.thumbnail_url || undefined}
               className="max-h-full max-w-full rounded-lg shadow-2xl bg-black"
             />
@@ -321,6 +347,37 @@ export function MediaViewerModal({
           </aside>
         )}
       </div>
+
+      <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle className="text-xl">Delete this memory?</DialogTitle>
+            <DialogDescription>
+              Move <strong>{item.original_filename}</strong> to Trash (recoverable for 30 days) or
+              delete it permanently right now.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-2">
+            <Button onClick={() => void deleteItem(false)} disabled={deleting}>
+              Move to Trash (30 days)
+            </Button>
+            <Button
+              variant="danger"
+              onClick={() => void deleteItem(true)}
+              disabled={deleting}
+            >
+              Delete Permanently
+            </Button>
+            <Button
+              variant="ghost"
+              onClick={() => setDeleteDialogOpen(false)}
+              disabled={deleting}
+            >
+              Cancel
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

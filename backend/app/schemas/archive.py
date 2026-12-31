@@ -47,6 +47,7 @@ class UpdateMediaRequest(BaseModel):
 
 class BulkMediaIdsRequest(BaseModel):
     media_ids: list[UUID] = Field(..., min_length=1, max_length=200)
+    permanent: bool = False
 
 
 class BulkFavoriteRequest(BaseModel):
@@ -54,11 +55,35 @@ class BulkFavoriteRequest(BaseModel):
     is_favorite: bool
 
 
+class DuplicateCheckItem(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    file_size_bytes: int = Field(..., ge=0)
+
+
+class DuplicateCheckRequest(BaseModel):
+    files: list[DuplicateCheckItem] = Field(..., min_length=1, max_length=200)
+
+
+class DuplicateMatch(BaseModel):
+    index: int
+    existing_id: UUID
+    original_filename: str
+    file_size_bytes: int
+    media_type: Literal["photo", "video"]
+    thumbnail_url: str | None = None
+    taken_at: datetime | None = None
+
+
+class DuplicateCheckResponse(BaseModel):
+    duplicates: list[DuplicateMatch] = Field(default_factory=list)
+
+
 class DirectUploadInitRequest(BaseModel):
     filename: str = Field(..., min_length=1, max_length=255)
     mime_type: str | None = Field(default=None, max_length=120)
     file_size_bytes: int = Field(..., ge=1)
     album_id: UUID | None = None
+    replace_media_id: UUID | None = None
 
 
 class DirectUploadInitResponse(BaseModel):

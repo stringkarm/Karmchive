@@ -47,6 +47,7 @@ export function DocumentsPage() {
   const [tagsText, setTagsText] = useState("");
   const [isSensitive, setIsSensitive] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [replacePromptOpen, setReplacePromptOpen] = useState(false);
 
   // Edit dialog
   const [editing, setEditing] = useState<DocumentItem | null>(null);
@@ -80,8 +81,7 @@ export function DocumentsPage() {
     return () => clearTimeout(t);
   }, [loadDocs]);
 
-  const handleUpload = async (e: FormEvent) => {
-    e.preventDefault();
+  const submitDocUpload = async (replaceExisting: boolean) => {
     if (!file) {
       toast.error("Please select a file.");
       return;
@@ -95,8 +95,16 @@ export function DocumentsPage() {
       if (description.trim()) fd.append("description", description.trim());
       if (tagsText.trim()) fd.append("tags", tagsText.trim());
       fd.append("is_sensitive", String(isSensitive));
+      if (replaceExisting) fd.append("replace_existing", "true");
       await apiRequest("/documents/upload", { method: "POST", body: fd });
-      toast.success(isSensitive ? "Document encrypted and stored safely." : "Document uploaded.");
+      toast.success(
+        replaceExisting
+          ? "Existing document replaced safely."
+          : isSensitive
+            ? "Document encrypted and stored safely."
+            : "Document uploaded."
+      );
+      setReplacePromptOpen(false);
       setUploadOpen(false);
       setFile(null);
       setTitle("");
@@ -104,10 +112,19 @@ export function DocumentsPage() {
       setTagsText("");
       void loadDocs();
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : "Upload failed.");
+      if (err instanceof ApiError && err.status === 409 && !replaceExisting) {
+        setReplacePromptOpen(true);
+      } else {
+        toast.error(err instanceof ApiError ? err.message : "Upload failed.");
+      }
     } finally {
       setUploading(false);
     }
+  };
+
+  const handleUpload = async (e: FormEvent) => {
+    e.preventDefault();
+    await submitDocUpload(false);
   };
 
   const handleUpdate = async (e: FormEvent) => {
@@ -377,6 +394,31 @@ export function DocumentsPage() {
               </Button>
             </div>
           )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Duplicate Document Confirmation */}
+      <Dialog open={replacePromptOpen} onOpenChange={setReplacePromptOpen}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle className="text-xl">Document already exists</DialogTitle>
+            <DialogDescription>
+              A document named <strong>{file?.name}</strong> is already stored in your archive.
+              Replace it with this version or skip uploading?
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-2">
+            <Button onClick={() => void submitDocUpload(true)} disabled={uploading}>
+              {uploading ? "Replacing…" : "Replace existing document"}
+            </Button>
+            <Button
+              variant="outline"
+              onClick={() => setReplacePromptOpen(false)}
+              disabled={uploading}
+            >
+              Skip duplicate
+            </Button>
+          </div>
         </DialogContent>
       </Dialog>
     </div>

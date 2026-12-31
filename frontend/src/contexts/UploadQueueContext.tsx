@@ -54,6 +54,31 @@ interface DirectInitResponse {
   upload_grant_token?: string | null;
 }
 
+interface DuplicateCheckResponse {
+  duplicates: {
+    index: number;
+    existing_id: string;
+    original_filename: string;
+    file_size_bytes: number;
+    media_type: "photo" | "video";
+    thumbnail_url: string | null;
+    taken_at: string | null;
+  }[];
+}
+
+export interface DuplicatePromptItem {
+  file: File;
+  isVideo: boolean;
+  existingId: string;
+  existingThumbnailUrl: string | null;
+}
+
+export interface DuplicatePromptState {
+  items: DuplicatePromptItem[];
+  albumId?: string;
+  takenDate?: string;
+}
+
 export interface PendingUploadItem {
   tempId: string;
   file: File;
@@ -63,6 +88,7 @@ export interface PendingUploadItem {
   previewUrl: string | null;
   albumId?: string;
   takenDate?: string;
+  replaceMediaId?: string;
   status: "uploading" | "error";
   progress: number;
   error?: string;
@@ -72,6 +98,7 @@ export interface UploadedEvent {
   item: MediaItem;
   albumId?: string;
   takenDate?: string;
+  replaced?: boolean;
 }
 
 type UploadedListener = (event: UploadedEvent) => void;
@@ -82,10 +109,12 @@ interface UploadQueueContextValue {
   errorCount: number;
   sessionTotal: number;
   completedCount: number;
+  duplicatePrompt: DuplicatePromptState | null;
   enqueueFiles: (
     fileList: FileList | File[],
     options?: { albumId?: string; takenDate?: string }
   ) => number;
+  resolveDuplicates: (action: "skip" | "replace" | "keep") => void;
   retryUpload: (tempId: string) => void;
   retryAllFailed: () => void;
   dismissUpload: (tempId: string) => void;
@@ -115,7 +144,12 @@ interface ThumbResult {
 async function createFastPhotoThumb(file: File): Promise<ThumbResult | null> {
   const lower = file.name.toLowerCase();
   const mime = (file.type || "").toLowerCase();
-  if (lower.endsWith(".heic") || lower.endsWith(".heif") || mime === "image/heic" || mime === "image/heif") {
+  if (
+    lower.endsWith(".heic") ||
+    lower.endsWith(".heif") ||
+    mime === "image/heic" ||
+    mime === "image/heif"
+  ) {
     return null;
   }
 
@@ -178,62 +212,87 @@ function captureVideoPoster(file: File): Promise<{ blob: Blob; previewUrl: strin
   return new Promise((resolve) => {
     const video = document.createElement("video");
     const objectUrl = URL.createObjectURL(file);
-    video.preload = "metadata";
+    let settled = false;
+
+    video.preload = "auto";
     video.muted = true;
     video.playsInline = true;
+    video.setAttribute("playsinline", "");
+    video.setAttribute("webkit-playsinline", "");
     video.src = objectUrl;
 
     const cleanup = () => {
+      video.onloadeddata = null;
+      video.onseeked = null;
+      video.onerror = null;
       URL.revokeObjectURL(objectUrl);
       video.remove();
     };
 
-    const timer = setTimeout(() => {
-      cleanup();
-      resolve(null);
-    }, 3500);
-
-    video.onloadeddata = () => {
-      video.currentTime = Math.min(0.5, (video.duration || 1) / 2);
-    };
-    video.onseeked = () => {
+    const finish = (result: { blob: Blob; previewUrl: string } | null) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      cleanup();
+      resolve(result);
+    };
+
+    const drawFrame = () => {
       try {
-        const vw = video.videoWidth || 480;
-        const vh = video.videoHeight || 270;
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        if (!vw || !vh) return false;
         const scale = Math.min(1, 600 / Math.max(vw, vh));
         const canvas = document.createElement("canvas");
         canvas.width = Math.max(1, Math.round(vw * scale));
         canvas.height = Math.max(1, Math.round(vh * scale));
         const ctx = canvas.getContext("2d");
-        if (!ctx) {
-          cleanup();
-          resolve(null);
-          return;
-        }
+        if (!ctx) return false;
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
         canvas.toBlob(
           (blob) => {
-            cleanup();
             if (!blob) {
-              resolve(null);
+              finish(null);
               return;
             }
-            resolve({ blob, previewUrl: URL.createObjectURL(blob) });
+            finish({ blob, previewUrl: URL.createObjectURL(blob) });
           },
           "image/jpeg",
           0.78
         );
+        return true;
       } catch {
-        cleanup();
-        resolve(null);
+        return false;
       }
     };
-    video.onerror = () => {
-      clearTimeout(timer);
-      cleanup();
-      resolve(null);
+
+    const timer = setTimeout(() => {
+      if (!drawFrame()) finish(null);
+    }, 6000);
+
+    video.onloadeddata = () => {
+      const targetTime = Number.isFinite(video.duration) && video.duration > 0
+        ? Math.min(0.15, video.duration / 4)
+        : 0;
+      if (targetTime > 0) {
+        try {
+          video.currentTime = targetTime;
+        } catch {
+          if (!drawFrame()) finish(null);
+        }
+      } else {
+        if (!drawFrame()) finish(null);
+      }
     };
+    video.onseeked = () => {
+      if (!drawFrame()) finish(null);
+    };
+    video.onerror = () => finish(null);
+    try {
+      video.load();
+    } catch {
+      // ignore load() errors on older browsers
+    }
   });
 }
 
@@ -241,6 +300,7 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<PendingUploadItem[]>([]);
   const [sessionTotal, setSessionTotal] = useState(0);
   const [completedCount, setCompletedCount] = useState(0);
+  const [duplicatePrompt, setDuplicatePrompt] = useState<DuplicatePromptState | null>(null);
 
   const itemsRef = useRef<PendingUploadItem[]>([]);
   const startedIdsRef = useRef<Set<string>>(new Set());
@@ -282,14 +342,14 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
     async (entry: PendingUploadItem): Promise<MediaItem> => {
       const takenAtIso = entry.takenDate ? `${entry.takenDate}T12:00:00Z` : undefined;
 
-      // Start generating tiny preview thumbnail immediately in parallel with init!
       const thumbPromise = entry.isVideo
         ? captureVideoPoster(entry.file).then((res) =>
-            res ? { blob: res.blob, previewUrl: res.previewUrl, width: undefined, height: undefined } : null
+            res
+              ? { blob: res.blob, previewUrl: res.previewUrl, width: undefined, height: undefined }
+              : null
           )
         : createFastPhotoThumb(entry.file);
 
-      // Update card preview as soon as tiny JPEG thumbnail is ready (typically <80ms)
       void thumbPromise.then((res) => {
         if (res?.previewUrl && itemsRef.current.some((q) => q.tempId === entry.tempId)) {
           updateItem(entry.tempId, { previewUrl: res.previewUrl });
@@ -303,6 +363,7 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
           mime_type: entry.file.type || null,
           file_size_bytes: entry.fileSizeBytes,
           album_id: entry.albumId || null,
+          replace_media_id: entry.replaceMediaId || null,
         }),
       });
 
@@ -352,6 +413,7 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
           fd.append("mime_type", init.mime_type || entry.file.type);
         }
         if (entry.albumId) fd.append("album_id", entry.albumId);
+        if (entry.replaceMediaId) fd.append("replace_media_id", entry.replaceMediaId);
         if (takenAtIso) fd.append("taken_at", takenAtIso);
         if (thumb?.width) fd.append("width", String(thumb.width));
         if (thumb?.height) fd.append("height", String(thumb.height));
@@ -368,6 +430,7 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
       const fd = new FormData();
       fd.append("file", entry.file);
       if (entry.albumId) fd.append("album_id", entry.albumId);
+      if (entry.replaceMediaId) fd.append("replace_media_id", entry.replaceMediaId);
       if (takenAtIso) fd.append("taken_at", takenAtIso);
       if (entry.isVideo) {
         const thumb = await thumbPromise;
@@ -396,11 +459,11 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
 
           try {
             const saved = await uploadSingle(next);
-            // Notify subscribers first so the real item appears right as the pending card clears!
             notifyUploaded({
               item: saved,
               albumId: next.albumId,
               takenDate: next.takenDate,
+              replaced: Boolean(next.replaceMediaId),
             });
             setItemsSynced((prev) => {
               const target = prev.find((q) => q.tempId === next.tempId);
@@ -433,7 +496,9 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
             const remainingErrors = itemsRef.current.some((q) => q.status === "error");
             if (count > 0 && !remainingErrors) {
               toast.success(
-                count === 1 ? "Added 1 memory to KARMCHIVE." : `Added ${count} memories to KARMCHIVE.`
+                count === 1
+                  ? "Saved 1 memory to KARMCHIVE."
+                  : `Saved ${count} memories to KARMCHIVE.`
               );
               setSessionTotal(0);
               setCompletedCount(0);
@@ -452,6 +517,16 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
     }
   }, [notifyUploaded, setItemsSynced, updateItem, uploadSingle]);
 
+  const startEntries = useCallback(
+    (entries: PendingUploadItem[]) => {
+      if (entries.length === 0) return;
+      setItemsSynced((prev) => [...entries, ...prev]);
+      setSessionTotal((t) => t + entries.length);
+      pumpWorkers();
+    },
+    [pumpWorkers, setItemsSynced]
+  );
+
   const enqueueFiles = useCallback(
     (
       fileList: FileList | File[],
@@ -460,40 +535,145 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
       const incoming = Array.from(fileList);
       if (incoming.length === 0) return 0;
 
-      const additions: PendingUploadItem[] = [];
-      let skipped = 0;
+      const valid: { file: File; isVideo: boolean }[] = [];
+      const seenKeys = new Set<string>();
+      let skippedUnsupported = 0;
+      let skippedSelfDup = 0;
 
       for (const file of incoming) {
         const check = isSupportedMediaFile(file);
         if (!check.ok) {
-          skipped += 1;
+          skippedUnsupported += 1;
           continue;
         }
-        additions.push({
-          tempId: `up-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
-          file,
-          isVideo: check.isVideo,
-          originalFilename: file.name || (check.isVideo ? "video.mp4" : "photo.jpg"),
-          fileSizeBytes: file.size,
-          previewUrl: null,
-          albumId: options?.albumId,
-          takenDate: options?.takenDate,
-          status: "uploading",
-          progress: 2,
-        });
+        const dedupeKey = `${(file.name || "").trim().toLowerCase()}::${file.size}`;
+        if (seenKeys.has(dedupeKey)) {
+          skippedSelfDup += 1;
+          continue;
+        }
+        seenKeys.add(dedupeKey);
+        valid.push({ file, isVideo: check.isVideo });
       }
 
-      if (skipped > 0) {
-        toast.error(`Skipped ${skipped} unsupported file(s).`);
+      if (skippedUnsupported > 0) {
+        toast.error(`Skipped ${skippedUnsupported} unsupported file(s).`);
       }
-      if (additions.length === 0) return 0;
+      if (skippedSelfDup > 0) {
+        toast.info(`Skipped ${skippedSelfDup} duplicate file(s) from your selection.`);
+      }
+      if (valid.length === 0) return 0;
 
-      setItemsSynced((prev) => [...additions, ...prev]);
-      setSessionTotal((t) => t + additions.length);
-      pumpWorkers();
-      return additions.length;
+      // Also skip files already actively uploading in the queue.
+      const activeKeys = new Set(
+        itemsRef.current.map((q) => `${q.originalFilename.trim().toLowerCase()}::${q.fileSizeBytes}`)
+      );
+      const candidates = valid.filter(
+        (v) => !activeKeys.has(`${(v.file.name || "").trim().toLowerCase()}::${v.file.size}`)
+      );
+      if (candidates.length === 0) {
+        toast.info("Those files are already uploading.");
+        return 0;
+      }
+
+      const toPending = (
+        c: { file: File; isVideo: boolean },
+        replaceMediaId?: string
+      ): PendingUploadItem => ({
+        tempId: `up-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+        file: c.file,
+        isVideo: c.isVideo,
+        originalFilename: c.file.name || (c.isVideo ? "video.mp4" : "photo.jpg"),
+        fileSizeBytes: c.file.size,
+        previewUrl: null,
+        albumId: options?.albumId,
+        takenDate: options?.takenDate,
+        replaceMediaId,
+        status: "uploading",
+        progress: 2,
+      });
+
+      // Check archive for duplicates asynchronously; immediately upload non-duplicates.
+      void (async () => {
+        try {
+          const resp = await apiRequest<DuplicateCheckResponse>("/media/check-duplicates", {
+            method: "POST",
+            body: JSON.stringify({
+              files: candidates.map((c) => ({
+                filename: c.file.name || (c.isVideo ? "video.mp4" : "photo.jpg"),
+                file_size_bytes: c.file.size,
+              })),
+            }),
+          });
+          const dupMap = new Map(resp.duplicates.map((d) => [d.index, d]));
+          const uniqueEntries: PendingUploadItem[] = [];
+          const dupItems: DuplicatePromptItem[] = [];
+
+          candidates.forEach((c, idx) => {
+            const match = dupMap.get(idx);
+            if (match) {
+              dupItems.push({
+                file: c.file,
+                isVideo: c.isVideo,
+                existingId: match.existing_id,
+                existingThumbnailUrl: match.thumbnail_url,
+              });
+            } else {
+              uniqueEntries.push(toPending(c));
+            }
+          });
+
+          if (uniqueEntries.length > 0) {
+            startEntries(uniqueEntries);
+          }
+          if (dupItems.length > 0) {
+            setDuplicatePrompt({
+              items: dupItems,
+              albumId: options?.albumId,
+              takenDate: options?.takenDate,
+            });
+          }
+        } catch {
+          // If duplicate check fails (network blip), never block uploading.
+          startEntries(candidates.map((c) => toPending(c)));
+        }
+      })();
+
+      return candidates.length;
     },
-    [pumpWorkers, setItemsSynced]
+    [startEntries]
+  );
+
+  const resolveDuplicates = useCallback(
+    (action: "skip" | "replace" | "keep") => {
+      const prompt = duplicatePrompt;
+      setDuplicatePrompt(null);
+      if (!prompt || prompt.items.length === 0) return;
+
+      if (action === "skip") {
+        toast.info(
+          prompt.items.length === 1
+            ? "Skipped duplicate file."
+            : `Skipped ${prompt.items.length} duplicate files.`
+        );
+        return;
+      }
+
+      const entries: PendingUploadItem[] = prompt.items.map((d) => ({
+        tempId: `up-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+        file: d.file,
+        isVideo: d.isVideo,
+        originalFilename: d.file.name || (d.isVideo ? "video.mp4" : "photo.jpg"),
+        fileSizeBytes: d.file.size,
+        previewUrl: null,
+        albumId: prompt.albumId,
+        takenDate: prompt.takenDate,
+        replaceMediaId: action === "replace" ? d.existingId : undefined,
+        status: "uploading",
+        progress: 2,
+      }));
+      startEntries(entries);
+    },
+    [duplicatePrompt, startEntries]
   );
 
   const retryUpload = useCallback(
@@ -548,7 +728,9 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
         errorCount,
         sessionTotal,
         completedCount,
+        duplicatePrompt,
         enqueueFiles,
+        resolveDuplicates,
         retryUpload,
         retryAllFailed,
         dismissUpload,

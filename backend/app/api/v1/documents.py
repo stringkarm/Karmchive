@@ -101,6 +101,7 @@ async def upload_document(
     tags: str | None = Form(default=None),
     is_sensitive: bool = Form(default=True),
     is_favorite: bool = Form(default=False),
+    replace_existing: bool = Form(default=False),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> DocumentResponse:
@@ -126,15 +127,83 @@ async def upload_document(
     stored_bytes = encrypt_bytes(raw) if is_sensitive else raw
     stored_size = len(stored_bytes)
 
-    if int(user.storage_used_bytes) + stored_size > int(user.storage_quota_bytes):
+    existing_docs = (
+        db.query(DocumentItem)
+        .filter(DocumentItem.user_id == user.id, DocumentItem.deleted_at.is_(None))
+        .all()
+    )
+    matched_doc = next(
+        (
+            d
+            for d in existing_docs
+            if d.original_filename.lower() == safe_name.lower()
+            and (int(d.file_size_bytes) == stored_size or int(d.file_size_bytes) == len(raw))
+        ),
+        None,
+    )
+    if matched_doc is not None and not replace_existing:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"A document named '{safe_name}' already exists.",
+        )
+
+    reclaimed = int(matched_doc.file_size_bytes) if matched_doc is not None else 0
+    if int(user.storage_used_bytes) - reclaimed + stored_size > int(user.storage_quota_bytes):
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail="Storage quota exceeded.",
         )
 
+    storage = get_storage_provider()
+    if matched_doc is not None:
+        old_key = matched_doc.storage_key
+        new_key = (
+            f"{user.id}/documents/{matched_doc.id}_{uuid.uuid4().hex[:6]}.bin"
+            if is_sensitive
+            else f"{user.id}/documents/{matched_doc.id}_{uuid.uuid4().hex[:6]}{ext}"
+        )
+        storage.put_object(
+            "originals",
+            new_key,
+            stored_bytes,
+            "application/octet-stream" if is_sensitive else mime_type,
+        )
+        try:
+            storage.delete_object("originals", old_key)
+        except Exception:
+            pass
+        matched_doc.title = (
+            title.strip()[:240]
+            if title and title.strip()
+            else Path(safe_name).stem[:240] or safe_name
+        )
+        matched_doc.original_filename = safe_name
+        matched_doc.mime_type = mime_type
+        matched_doc.category = category.strip()[:64] or "Personal"
+        matched_doc.description = description.strip() if description and description.strip() else None
+        matched_doc.tags = normalize_tags(tags)
+        matched_doc.file_size_bytes = stored_size
+        matched_doc.storage_key = new_key
+        matched_doc.is_sensitive = bool(is_sensitive)
+        matched_doc.is_encrypted = bool(is_sensitive)
+        matched_doc.is_favorite = bool(is_favorite)
+        user.storage_used_bytes = max(0, int(user.storage_used_bytes) - reclaimed + stored_size)
+        log_activity(
+            db,
+            user_id=user.id,
+            action="document.replaced",
+            entity_type="document",
+            entity_id=str(matched_doc.id),
+            summary=f"Replaced document “{matched_doc.title}”",
+            ip_address=get_client_ip(request),
+        )
+        db.commit()
+        db.refresh(matched_doc)
+        return serialize_document(matched_doc)
+
     doc_id = uuid.uuid4()
     storage_key = f"{user.id}/documents/{doc_id}.bin" if is_sensitive else f"{user.id}/documents/{doc_id}{ext}"
-    get_storage_provider().put_object(
+    storage.put_object(
         "originals",
         storage_key,
         stored_bytes,

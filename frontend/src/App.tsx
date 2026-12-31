@@ -1,5 +1,6 @@
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { Toaster } from "sonner";
+import { DuplicateResolveModal } from "@/components/archive/DuplicateResolveModal";
 import { LoadingScreen } from "@/components/brand/LoadingScreen";
 import { AppShell } from "@/components/layout/AppShell";
 import { InstallAppModal } from "@/components/pwa/InstallAppModal";
@@ -281,6 +282,7 @@ export default function App() {
           <PwaInstallProvider>
             <BrowserRouter>
               <AppRoutes />
+              <DuplicateResolveModal />
               <InstallAppModal />
               <Toaster
                 richColors

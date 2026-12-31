@@ -66,7 +66,14 @@ export function AlbumDetailPage() {
   const albumPending = pendingUploads.filter((p) => p.albumId === albumId);
 
   useEffect(() => {
-    return subscribeUploaded(({ item, albumId: targetAlbumId }) => {
+    return subscribeUploaded(({ item, albumId: targetAlbumId, replaced }) => {
+      if (replaced) {
+        setAlbum((prev) =>
+          prev ? { ...prev, media: prev.media.map((m) => (m.id === item.id ? item : m)) } : prev
+        );
+        setDraftOrder((prev) => prev.map((m) => (m.id === item.id ? item : m)));
+        return;
+      }
       if (targetAlbumId !== albumId) return;
       setAlbum((prev) => {
         if (!prev) return prev;
@@ -327,10 +334,20 @@ export function AlbumDetailPage() {
                     alt={item.caption || item.original_filename}
                     className="w-full h-full object-cover"
                   />
+                ) : item.media_type === "video" ? (
+                  <video
+                    src={`${item.original_url}#t=0.1`}
+                    muted
+                    playsInline
+                    preload="metadata"
+                    className="w-full h-full object-cover bg-black pointer-events-none"
+                  />
                 ) : (
-                  <div className="w-full h-full flex items-center justify-center text-accent bg-accent-soft/50">
-                    {item.media_type === "video" ? <Film className="h-8 w-8" /> : <ImageIcon className="h-8 w-8" />}
-                  </div>
+                  <img
+                    src={item.preview_url || item.original_url}
+                    alt={item.caption || item.original_filename}
+                    className="w-full h-full object-cover"
+                  />
                 )}
               </button>
 

@@ -3,7 +3,6 @@ import { Link, useSearchParams } from "react-router-dom";
 import {
   CheckSquare,
   Download,
-  Film,
   FolderHeart,
   FolderPlus,
   Heart,
@@ -13,6 +12,7 @@ import {
   Play,
   Rows3,
   Search,
+  Share2,
   Square,
   Trash2,
   Upload,
@@ -22,6 +22,7 @@ import { MediaUploadModal } from "@/components/archive/MediaUploadModal";
 import { MediaViewerModal } from "@/components/archive/MediaViewerModal";
 import { PendingUploadCard } from "@/components/archive/PendingUploadCard";
 import { useUploadQueue } from "@/contexts/UploadQueueContext";
+import { shareMediaItems } from "@/lib/shareMedia";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -63,6 +64,8 @@ export function MediaArchivePage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [albumPickerOpen, setAlbumPickerOpen] = useState(false);
   const [downloadingZip, setDownloadingZip] = useState(false);
+  const [deleteTargetIds, setDeleteTargetIds] = useState<string[] | null>(null);
+  const [deletingItems, setDeletingItems] = useState(false);
 
   const {
     items: pendingUploads,
@@ -79,10 +82,15 @@ export function MediaArchivePage() {
     });
   }, [pendingUploads, mediaType]);
 
-  // Swap completed uploads into the gallery immediately without flashing a skeleton!
+  // Swap completed or replaced uploads into the gallery immediately without flashing a skeleton!
   useEffect(() => {
-    return subscribeUploaded(({ item }) => {
-      setItems((prev) => (prev.some((x) => x.id === item.id) ? prev : [item, ...prev]));
+    return subscribeUploaded(({ item, replaced }) => {
+      setItems((prev) => {
+        if (replaced || prev.some((x) => x.id === item.id)) {
+          return prev.map((x) => (x.id === item.id ? item : x));
+        }
+        return [item, ...prev];
+      });
     });
   }, [subscribeUploaded]);
 
@@ -182,21 +190,40 @@ export function MediaArchivePage() {
     }
   };
 
-  const handleBulkTrash = async () => {
-    const ids = Array.from(selectedIds);
-    if (ids.length === 0) return;
+  const confirmDelete = async (permanent: boolean) => {
+    if (!deleteTargetIds || deleteTargetIds.length === 0) return;
+    setDeletingItems(true);
     try {
       await apiRequest("/media/bulk/trash", {
         method: "POST",
-        body: JSON.stringify({ media_ids: ids }),
+        body: JSON.stringify({ media_ids: deleteTargetIds, permanent }),
       });
-      toast.success(`Moved ${ids.length} item(s) to Trash.`);
-      setSelectedIds(new Set());
-      setSelectMode(false);
-      void loadData();
+      toast.success(
+        permanent
+          ? `Permanently deleted ${deleteTargetIds.length} item(s).`
+          : `Moved ${deleteTargetIds.length} item(s) to Trash.`
+      );
+      const removed = new Set(deleteTargetIds);
+      setItems((prev) => prev.filter((x) => !removed.has(x.id)));
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        removed.forEach((id) => next.delete(id));
+        return next;
+      });
+      if (selectMode && selectedIds.size <= deleteTargetIds.length) {
+        setSelectMode(false);
+      }
+      setDeleteTargetIds(null);
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : "Could not move items to trash.");
+      toast.error(err instanceof ApiError ? err.message : "Could not delete items.");
+    } finally {
+      setDeletingItems(false);
     }
+  };
+
+  const handleBulkShare = () => {
+    const picked = items.filter((i) => selectedIds.has(i.id));
+    void shareMediaItems(picked);
   };
 
   const handleBulkDownload = async () => {
@@ -252,22 +279,27 @@ export function MediaArchivePage() {
               isMasonry ? "h-auto" : "h-full"
             )}
           />
-        ) : (
-          <div
+        ) : item.media_type === "video" ? (
+          <video
+            src={`${item.original_url}#t=0.1`}
+            muted
+            playsInline
+            preload="metadata"
             className={cn(
-              "w-full flex flex-col items-center justify-center gap-2 text-accent bg-accent-soft/50",
+              "w-full object-cover bg-black pointer-events-none",
               isMasonry ? "h-48" : "h-full"
             )}
-          >
-            {item.media_type === "video" ? (
-              <Film className="h-8 w-8" />
-            ) : (
-              <ImageIcon className="h-8 w-8" />
+          />
+        ) : (
+          <img
+            src={item.preview_url || item.original_url}
+            alt={item.caption || item.original_filename}
+            loading="lazy"
+            className={cn(
+              "w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]",
+              isMasonry ? "h-auto" : "h-full"
             )}
-            <span className="text-[11px] font-medium px-2 text-center truncate max-w-full">
-              {item.original_filename}
-            </span>
-          </div>
+          />
         )}
 
         {/* Video badge */}
@@ -292,10 +324,40 @@ export function MediaArchivePage() {
           </div>
         )}
 
-        {/* Hover caption */}
-        <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 via-black/25 to-transparent p-2.5 opacity-0 group-hover:opacity-100 transition-opacity">
-          <p className="text-xs font-medium text-white truncate">{item.caption || item.original_filename}</p>
-          <p className="text-[10px] text-white/75">{formatBytes(item.file_size_bytes)}</p>
+        {/* Hover caption & quick Share / Delete */}
+        <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/30 to-transparent p-2.5 opacity-0 group-hover:opacity-100 transition-opacity flex items-end justify-between gap-2">
+          <div className="min-w-0">
+            <p className="text-xs font-medium text-white truncate">{item.caption || item.original_filename}</p>
+            <p className="text-[10px] text-white/75">{formatBytes(item.file_size_bytes)}</p>
+          </div>
+          {!selectMode && (
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void shareMediaItems([item]);
+                }}
+                className="h-7 w-7 rounded-full bg-black/60 hover:bg-white hover:text-black text-white flex items-center justify-center transition-colors cursor-pointer"
+                title="Share"
+                aria-label="Share"
+              >
+                <Share2 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setDeleteTargetIds([item.id]);
+                }}
+                className="h-7 w-7 rounded-full bg-black/60 hover:bg-red-600 text-white flex items-center justify-center transition-colors cursor-pointer"
+                title="Delete"
+                aria-label="Delete"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -450,7 +512,7 @@ export function MediaArchivePage() {
 
       {/* Bulk Action Bar */}
       {selectMode && selectedIds.size > 0 && (
-        <div className="sticky top-20 z-20 rounded-xl bg-foreground text-surface px-4 py-2.5 shadow-lg flex flex-wrap items-center justify-between gap-3">
+        <div className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] inset-x-3 lg:sticky lg:top-20 lg:inset-x-auto z-30 rounded-xl bg-foreground text-surface px-4 py-2.5 shadow-lg flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex items-center gap-3">
             <span className="text-sm font-medium">{selectedIds.size} selected</span>
             <button
@@ -460,22 +522,30 @@ export function MediaArchivePage() {
               Select all
             </button>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button size="sm" variant="secondary" onClick={handleBulkShare}>
+              <Share2 className="h-3.5 w-3.5" />
+              Share
+            </Button>
             <Button size="sm" variant="secondary" onClick={() => handleBulkFavorite(true)}>
               <Heart className="h-3.5 w-3.5" />
               Favorite
             </Button>
             <Button size="sm" variant="secondary" onClick={() => setAlbumPickerOpen(true)}>
               <FolderPlus className="h-3.5 w-3.5" />
-              Add to album
+              Album
             </Button>
             <Button size="sm" variant="secondary" onClick={handleBulkDownload} disabled={downloadingZip}>
               <Download className="h-3.5 w-3.5" />
-              {downloadingZip ? "Preparing ZIP…" : "Download ZIP"}
+              {downloadingZip ? "ZIP…" : "ZIP"}
             </Button>
-            <Button size="sm" variant="danger" onClick={handleBulkTrash}>
+            <Button
+              size="sm"
+              variant="danger"
+              onClick={() => setDeleteTargetIds(Array.from(selectedIds))}
+            >
               <Trash2 className="h-3.5 w-3.5" />
-              Trash
+              Delete
             </Button>
           </div>
         </div>
@@ -640,6 +710,41 @@ export function MediaArchivePage() {
           });
         }}
       />
+
+      {/* Delete Confirmation Dialog */}
+      <Dialog open={deleteTargetIds !== null} onOpenChange={(o) => !o && setDeleteTargetIds(null)}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle className="text-xl">
+              {deleteTargetIds && deleteTargetIds.length > 1
+                ? `Delete ${deleteTargetIds.length} items?`
+                : "Delete this item?"}
+            </DialogTitle>
+            <DialogDescription>
+              Move to Trash (recoverable for 30 days) or permanently delete to free storage right away.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-2">
+            <Button onClick={() => void confirmDelete(false)} disabled={deletingItems}>
+              Move to Trash (30 days)
+            </Button>
+            <Button
+              variant="danger"
+              onClick={() => void confirmDelete(true)}
+              disabled={deletingItems}
+            >
+              Delete Permanently
+            </Button>
+            <Button
+              variant="ghost"
+              onClick={() => setDeleteTargetIds(null)}
+              disabled={deletingItems}
+            >
+              Cancel
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       {/* Add to Album Picker */}
       <Dialog open={albumPickerOpen} onOpenChange={setAlbumPickerOpen}>

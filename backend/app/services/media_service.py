@@ -12,6 +12,13 @@ from fastapi import HTTPException, status
 from PIL import Image, ImageOps, UnidentifiedImageError
 from sqlalchemy.orm import Session
 
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+except Exception:
+    pass
+
 from app.core.config import get_settings
 from app.core.security import sign_media_access
 from app.core.storage import get_storage_provider
@@ -314,7 +321,9 @@ def build_signed_media_url(media_id: uuid.UUID, user_id: uuid.UUID, variant: str
 
 def serialize_media(item: MediaItem, album_ids: list[uuid.UUID] | None = None) -> MediaItemResponse:
     thumb_url = (
-        build_signed_media_url(item.id, item.user_id, "thumbnail") if item.thumbnail_key else None
+        build_signed_media_url(item.id, item.user_id, "thumbnail")
+        if (item.thumbnail_key or item.media_type == "photo")
+        else None
     )
     preview_url = (
         build_signed_media_url(item.id, item.user_id, "preview") if item.preview_key else None

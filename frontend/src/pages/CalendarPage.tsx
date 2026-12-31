@@ -134,8 +134,17 @@ export function CalendarPage() {
   }, [summaryRange]);
 
   useEffect(() => {
-    return subscribeUploaded(({ item, takenDate }) => {
-      if (takenDate === selectedDate) {
+    return subscribeUploaded(({ item, takenDate, replaced }) => {
+      if (replaced) {
+        setDayDetail((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            photos: prev.photos.map((p) => (p.id === item.id ? item : p)),
+            videos: prev.videos.map((v) => (v.id === item.id ? item : v)),
+          };
+        });
+      } else if (takenDate === selectedDate) {
         setDayDetail((prev) => {
           if (!prev) return prev;
           if (item.media_type === "video") {
@@ -794,10 +803,20 @@ export function CalendarPage() {
                             alt={m.caption || m.original_filename}
                             className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                           />
+                        ) : m.media_type === "video" ? (
+                          <video
+                            src={`${m.original_url}#t=0.1`}
+                            muted
+                            playsInline
+                            preload="metadata"
+                            className="h-full w-full object-cover bg-black pointer-events-none"
+                          />
                         ) : (
-                          <div className="h-full w-full flex items-center justify-center text-muted">
-                            {m.media_type === "video" ? <Film className="h-6 w-6" /> : <ImageIcon className="h-6 w-6" />}
-                          </div>
+                          <img
+                            src={m.preview_url || m.original_url}
+                            alt={m.caption || m.original_filename}
+                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                          />
                         )}
                         {m.media_type === "video" && (
                           <span className="absolute right-2 top-2 rounded-full bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-white">

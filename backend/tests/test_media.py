@@ -302,3 +302,86 @@ def test_direct_upload_init_complete_and_ownership(client: TestClient) -> None:
     assert f_item["height"] == 900
     assert f_item["thumbnail_url"] is not None
     assert client.get(f_item["thumbnail_url"]).headers["content-type"] == "image/webp"
+
+
+def test_duplicate_check_replace_and_permanent_delete(client: TestClient) -> None:
+    import uuid
+    from app.core.storage import get_storage_provider
+
+    reg = register_user(client, email="dupreplace@example.com")
+    headers = auth_headers(reg["access_token"])
+
+    orig_bytes = _make_png(200, 200, (120, 100, 80))
+    up = client.post(
+        "/api/v1/media/upload",
+        files={"file": ("IMG_1001.png", orig_bytes, "image/png")},
+        headers=headers,
+    )
+    assert up.status_code == 201
+    existing = up.json()
+
+    # Check duplicates catches case-insensitive filename + size match.
+    chk = client.post(
+        "/api/v1/media/check-duplicates",
+        json={
+            "files": [
+                {"filename": "img_1001.png", "file_size_bytes": len(orig_bytes)},
+                {"filename": "unique.png", "file_size_bytes": len(orig_bytes)},
+            ]
+        },
+        headers=headers,
+    )
+    assert chk.status_code == 200
+    dups = chk.json()["duplicates"]
+    assert len(dups) == 1
+    assert dups[0]["index"] == 0
+    assert dups[0]["existing_id"] == existing["id"]
+
+    # Replace existing media item via direct/complete preserving its ID.
+    me = client.get("/api/v1/users/me", headers=headers).json()
+    new_mid = str(uuid.uuid4())
+    new_key = f"{me['id']}/media/{new_mid}.png"
+    replacement_bytes = _make_png(320, 240, (20, 20, 20))
+    get_storage_provider().put_object("originals", new_key, replacement_bytes, "image/png")
+
+    rep = client.post(
+        "/api/v1/media/direct/complete",
+        data={
+            "media_id": new_mid,
+            "storage_key": new_key,
+            "original_filename": "IMG_1001.png",
+            "mime_type": "image/png",
+            "replace_media_id": existing["id"],
+            "width": "320",
+            "height": "240",
+        },
+        files={"poster": ("thumb.png", _make_png(160, 120), "image/png")},
+        headers=headers,
+    )
+    assert rep.status_code == 201, rep.text
+    replaced = rep.json()
+    assert replaced["id"] == existing["id"]
+    assert replaced["width"] == 320
+    assert client.get(replaced["original_url"]).content == replacement_bytes
+
+    # Still only 1 item in gallery.
+    assert client.get("/api/v1/media", headers=headers).json()["total"] == 1
+
+    # Single permanent delete reclaims storage immediately.
+    d_perm = client.delete(f"/api/v1/media/{existing['id']}?permanent=true", headers=headers)
+    assert d_perm.status_code == 200
+    assert client.get("/api/v1/media", headers=headers).json()["total"] == 0
+    assert client.get("/api/v1/trash", headers=headers).json()["total"] == 0
+    assert client.get("/api/v1/users/me", headers=headers).json()["storage"]["used_bytes"] == 0
+
+    # Bulk permanent delete also reclaims storage immediately.
+    a = client.post("/api/v1/media/upload", files={"file": ("b1.png", orig_bytes, "image/png")}, headers=headers).json()
+    b = client.post("/api/v1/media/upload", files={"file": ("b2.png", orig_bytes, "image/png")}, headers=headers).json()
+    bp = client.post(
+        "/api/v1/media/bulk/trash",
+        json={"media_ids": [a["id"], b["id"]], "permanent": True},
+        headers=headers,
+    )
+    assert bp.status_code == 200
+    assert client.get("/api/v1/media", headers=headers).json()["total"] == 0
+    assert client.get("/api/v1/users/me", headers=headers).json()["storage"]["used_bytes"] == 0

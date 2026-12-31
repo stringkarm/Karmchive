@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote
 
 from app.core.config import get_settings
 
@@ -36,6 +37,11 @@ class StorageProvider(ABC):
     @abstractmethod
     def head_object(self, bucket_kind: BucketKind, key: str) -> int | None:
         """Return stored object size in bytes, or None if missing."""
+
+    def get_range(self, bucket_kind: BucketKind, key: str, start: int, end: int) -> tuple[bytes, str]:
+        """Return (bytes[start:end+1], content_type) for byte-range streaming."""
+        data, content_type = self.get_object(bucket_kind, key)
+        return data[start : end + 1], content_type
 
     def iter_object(
         self,
@@ -113,6 +119,21 @@ class LocalStorageProvider(StorageProvider):
             return None
         return target.stat().st_size
 
+    def get_range(self, bucket_kind: BucketKind, key: str, start: int, end: int) -> tuple[bytes, str]:
+        target = self._resolve_path(bucket_kind, key)
+        if not target.exists():
+            raise FileNotFoundError(f"Storage object not found: {bucket_kind}/{key}")
+        meta_path = target.with_suffix(target.suffix + ".ctype")
+        if meta_path.exists():
+            content_type = meta_path.read_text(encoding="utf-8").strip()
+        else:
+            guessed, _ = mimetypes.guess_type(target.name)
+            content_type = guessed or "application/octet-stream"
+        length = max(0, end - start + 1)
+        with target.open("rb") as fh:
+            fh.seek(start)
+            return fh.read(length), content_type
+
 
 class S3StorageProvider(StorageProvider):
     """S3-compatible object storage provider (AWS S3, MinIO, Cloudflare R2, Backblaze B2)."""
@@ -188,6 +209,17 @@ class S3StorageProvider(StorageProvider):
         except ClientError:
             return None
 
+    def get_range(self, bucket_kind: BucketKind, key: str, start: int, end: int) -> tuple[bytes, str]:
+        safe_key = _validate_key(key)
+        response = self.client.get_object(
+            Bucket=self._bucket(bucket_kind),
+            Key=safe_key,
+            Range=f"bytes={start}-{end}",
+        )
+        data = response["Body"].read()
+        content_type = response.get("ContentType") or "application/octet-stream"
+        return data, content_type
+
 
 class VercelBlobStorageProvider(StorageProvider):
     """Private Vercel Blob object storage provider with originals/ and thumbnails/ prefixes."""
@@ -252,6 +284,45 @@ class VercelBlobStorageProvider(StorageProvider):
             return int(info.size)
         except self._not_found_error:
             return None
+
+    def get_range(self, bucket_kind: BucketKind, key: str, start: int, end: int) -> tuple[bytes, str]:
+        pathname = self._pathname(bucket_kind, key)
+        token = (os.getenv("BLOB_READ_WRITE_TOKEN") or os.getenv("VERCEL_BLOB_READ_WRITE_TOKEN") or "").strip()
+        if token.startswith("vercel_blob_rw_"):
+            parts = token.split("_")
+            if len(parts) >= 5 and parts[3]:
+                store_id = parts[3].removeprefix("store_").lower()
+                url = f"https://{store_id}.private.blob.vercel-storage.com/{quote(pathname, safe='/')}"
+                try:
+                    import httpx
+
+                    resp = httpx.get(
+                        url,
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Range": f"bytes={start}-{end}",
+                        },
+                        timeout=30.0,
+                        follow_redirects=False,
+                    )
+                    if resp.status_code == 404:
+                        raise FileNotFoundError(f"Storage object not found: {pathname}")
+                    if resp.status_code in (200, 206):
+                        content_type = resp.headers.get("content-type")
+                        if not content_type:
+                            guessed, _ = mimetypes.guess_type(pathname)
+                            content_type = guessed or "application/octet-stream"
+                        body = resp.content
+                        if resp.status_code == 200:
+                            body = body[start : end + 1]
+                        return body, content_type
+                except FileNotFoundError:
+                    raise
+                except Exception:
+                    pass
+        # Fallback if token format unavailable or direct range failed
+        data, content_type = self.get_object(bucket_kind, key)
+        return data[start : end + 1], content_type
 
     def iter_object(
         self,

@@ -34,6 +34,9 @@ from app.schemas.archive import (
     BulkMediaIdsRequest,
     DirectUploadInitRequest,
     DirectUploadInitResponse,
+    DuplicateCheckRequest,
+    DuplicateCheckResponse,
+    DuplicateMatch,
     MediaItemResponse,
     MediaListResponse,
     UpdateMediaRequest,
@@ -41,7 +44,9 @@ from app.schemas.archive import (
 from app.schemas.auth import MessageResponse
 from app.services.media_service import (
     build_poster_thumbnail,
+    build_signed_media_url,
     create_blob_upload_grant,
+    delete_media_files,
     get_album_ids_map,
     inspect_and_prepare_media,
     normalize_tags,
@@ -69,12 +74,54 @@ def _parse_iso_datetime(value: str | None) -> datetime | None:
         )
 
 
+@router.post("/check-duplicates", response_model=DuplicateCheckResponse)
+def check_duplicates(
+    payload: DuplicateCheckRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DuplicateCheckResponse:
+    active_items = (
+        db.query(MediaItem)
+        .filter(MediaItem.user_id == user.id, MediaItem.deleted_at.is_(None))
+        .order_by(MediaItem.created_at.desc())
+        .all()
+    )
+    index_map: dict[tuple[str, int], MediaItem] = {}
+    for row in active_items:
+        key = ((row.original_filename or "").strip().lower(), int(row.file_size_bytes))
+        index_map.setdefault(key, row)
+
+    matches: list[DuplicateMatch] = []
+    for idx, candidate in enumerate(payload.files):
+        key = (candidate.filename.strip().lower(), int(candidate.file_size_bytes))
+        hit = index_map.get(key)
+        if hit is not None:
+            thumb_url = (
+                build_signed_media_url(hit.id, hit.user_id, "thumbnail")
+                if (hit.thumbnail_key or hit.media_type == "photo")
+                else None
+            )
+            matches.append(
+                DuplicateMatch(
+                    index=idx,
+                    existing_id=hit.id,
+                    original_filename=hit.original_filename,
+                    file_size_bytes=int(hit.file_size_bytes),
+                    media_type=hit.media_type,  # type: ignore[arg-type]
+                    thumbnail_url=thumb_url,
+                    taken_at=hit.taken_at,
+                )
+            )
+    return DuplicateCheckResponse(duplicates=matches)
+
+
 @router.post("/upload", response_model=MediaItemResponse, status_code=status.HTTP_201_CREATED)
 async def upload_media(
     request: Request,
     file: UploadFile = File(...),
     poster: UploadFile | None = File(default=None),
     album_id: uuid.UUID | None = Form(default=None),
+    replace_media_id: uuid.UUID | None = Form(default=None),
     caption: str | None = Form(default=None),
     description: str | None = Form(default=None),
     tags: str | None = Form(default=None),
@@ -84,6 +131,23 @@ async def upload_media(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> MediaItemResponse:
+    replace_target: MediaItem | None = None
+    if replace_media_id is not None:
+        replace_target = (
+            db.query(MediaItem)
+            .filter(
+                MediaItem.id == replace_media_id,
+                MediaItem.user_id == user.id,
+                MediaItem.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if replace_target is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Item to replace was not found.",
+            )
+
     target_album: Album | None = None
     if album_id is not None:
         target_album = (
@@ -108,18 +172,24 @@ async def upload_media(
     orig_size = len(raw_bytes)
     thumb_total_size = (len(thumb_bytes) if thumb_bytes else 0) + (len(preview_bytes) if preview_bytes else 0)
     total_delta = orig_size + thumb_total_size
+    reclaimed = (
+        int(replace_target.file_size_bytes) + int(replace_target.thumbnail_size_bytes)
+        if replace_target is not None
+        else 0
+    )
 
-    if int(user.storage_used_bytes) + total_delta > int(user.storage_quota_bytes):
+    if int(user.storage_used_bytes) - reclaimed + total_delta > int(user.storage_quota_bytes):
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail="Storage quota exceeded. Delete unused items or free space before uploading.",
         )
 
     parsed_taken_at = _parse_iso_datetime(taken_at) or prepared["exif_taken_at"] or utcnow()
-    media_id = uuid.uuid4()
     storage = get_storage_provider()
+    suffix = f"_{uuid.uuid4().hex[:6]}" if replace_target is not None else ""
+    media_id = replace_target.id if replace_target is not None else uuid.uuid4()
 
-    storage_key = f"{user.id}/media/{media_id}.{prepared['ext']}"
+    storage_key = f"{user.id}/media/{media_id}{suffix}.{prepared['ext']}"
     thumb_key: str | None = None
     preview_key: str | None = None
 
@@ -127,10 +197,10 @@ async def upload_media(
     storage.put_object("originals", storage_key, raw_bytes, prepared["mime_type"])
     try:
         if thumb_bytes:
-            thumb_key = f"{user.id}/media/{media_id}_thumb.webp"
+            thumb_key = f"{user.id}/media/{media_id}{suffix}_thumb.webp"
             storage.put_object("thumbnails", thumb_key, thumb_bytes, "image/webp")
         if preview_bytes:
-            preview_key = f"{user.id}/media/{media_id}_preview.webp"
+            preview_key = f"{user.id}/media/{media_id}{suffix}_preview.webp"
             storage.put_object("thumbnails", preview_key, preview_bytes, "image/webp")
     except Exception:
         storage.delete_object("originals", storage_key)
@@ -139,6 +209,43 @@ async def upload_media(
         if preview_key:
             storage.delete_object("thumbnails", preview_key)
         raise
+
+    if replace_target is not None:
+        delete_media_files(replace_target)
+        replace_target.media_type = prepared["media_type"]
+        replace_target.original_filename = prepared["original_filename"]
+        replace_target.mime_type = prepared["mime_type"]
+        replace_target.file_size_bytes = orig_size
+        replace_target.thumbnail_size_bytes = thumb_total_size
+        replace_target.storage_key = storage_key
+        replace_target.thumbnail_key = thumb_key
+        replace_target.preview_key = preview_key
+        replace_target.width = prepared["width"]
+        replace_target.height = prepared["height"]
+        if caption is not None:
+            replace_target.caption = caption.strip()[:300] or None
+        if description is not None:
+            replace_target.description = description.strip()[:4000] or None
+        if tags is not None:
+            replace_target.tags = normalize_tags(tags)
+        if taken_at or prepared["exif_taken_at"]:
+            replace_target.taken_at = parsed_taken_at
+        if location_label is not None:
+            replace_target.location_label = location_label.strip()[:200] or None
+        user.storage_used_bytes = max(0, int(user.storage_used_bytes) - reclaimed + total_delta)
+        log_activity(
+            db,
+            user_id=user.id,
+            action="media.replaced",
+            entity_type=replace_target.media_type,
+            entity_id=str(replace_target.id),
+            summary=f"Replaced {replace_target.media_type} {replace_target.original_filename}",
+            ip_address=get_client_ip(request),
+        )
+        db.commit()
+        db.refresh(replace_target)
+        album_map = get_album_ids_map(db, [replace_target.id])
+        return serialize_media(replace_target, album_ids=album_map.get(replace_target.id, []))
 
     item = MediaItem(
         id=media_id,
@@ -219,7 +326,22 @@ def init_direct_upload(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail=f"{media_type.capitalize()} exceeds maximum size of {max_allowed // (1024 * 1024)} MB.",
         )
-    if int(user.storage_used_bytes) + payload.file_size_bytes > int(user.storage_quota_bytes):
+    reclaimed = 0
+    if payload.replace_media_id is not None:
+        replace_item = (
+            db.query(MediaItem)
+            .filter(
+                MediaItem.id == payload.replace_media_id,
+                MediaItem.user_id == user.id,
+                MediaItem.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if replace_item is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Item to replace was not found.")
+        reclaimed = int(replace_item.file_size_bytes) + int(replace_item.thumbnail_size_bytes)
+
+    if int(user.storage_used_bytes) - reclaimed + payload.file_size_bytes > int(user.storage_quota_bytes):
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail="Storage quota exceeded. Delete unused items or free space before uploading.",
@@ -263,6 +385,7 @@ async def complete_direct_upload(
     taken_at: str | None = Form(default=None),
     width: int | None = Form(default=None),
     height: int | None = Form(default=None),
+    replace_media_id: uuid.UUID | None = Form(default=None),
     poster: UploadFile | None = File(default=None),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -276,12 +399,30 @@ async def complete_direct_upload(
             detail="Invalid storage key for this user.",
         )
 
-    existing = db.query(MediaItem).filter(MediaItem.id == media_id).first()
-    if existing is not None:
-        if existing.user_id != user.id:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden.")
-        album_map = get_album_ids_map(db, [existing.id])
-        return serialize_media(existing, album_ids=album_map.get(existing.id, []))
+    replace_target: MediaItem | None = None
+    if replace_media_id is not None:
+        replace_target = (
+            db.query(MediaItem)
+            .filter(
+                MediaItem.id == replace_media_id,
+                MediaItem.user_id == user.id,
+                MediaItem.deleted_at.is_(None),
+            )
+            .first()
+        )
+        if replace_target is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Item to replace was not found.",
+            )
+
+    if replace_target is None:
+        existing = db.query(MediaItem).filter(MediaItem.id == media_id).first()
+        if existing is not None:
+            if existing.user_id != user.id:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden.")
+            album_map = get_album_ids_map(db, [existing.id])
+            return serialize_media(existing, album_ids=album_map.get(existing.id, []))
 
     target_album: Album | None = None
     if album_id is not None:
@@ -316,7 +457,12 @@ async def complete_direct_upload(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail=f"{media_type.capitalize()} exceeds maximum size of {max_allowed // (1024 * 1024)} MB.",
         )
-    if int(user.storage_used_bytes) + orig_size > int(user.storage_quota_bytes):
+    reclaimed = (
+        int(replace_target.file_size_bytes) + int(replace_target.thumbnail_size_bytes)
+        if replace_target is not None
+        else 0
+    )
+    if int(user.storage_used_bytes) - reclaimed + orig_size > int(user.storage_quota_bytes):
         storage.delete_object("originals", cleaned_key)
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
@@ -379,6 +525,35 @@ async def complete_direct_upload(
 
     parsed_taken_at = _parse_iso_datetime(taken_at) or exif_taken_at or utcnow()
     safe_name = Path(original_filename or f"upload.{ext}").name[:255]
+
+    if replace_target is not None:
+        delete_media_files(replace_target)
+        replace_target.media_type = media_type
+        replace_target.original_filename = safe_name
+        replace_target.mime_type = resolved_mime
+        replace_target.file_size_bytes = orig_size
+        replace_target.thumbnail_size_bytes = thumb_total_size
+        replace_target.storage_key = cleaned_key
+        replace_target.thumbnail_key = thumb_key
+        replace_target.preview_key = preview_key
+        replace_target.width = final_width
+        replace_target.height = final_height
+        if taken_at or exif_taken_at:
+            replace_target.taken_at = parsed_taken_at
+        user.storage_used_bytes = max(0, int(user.storage_used_bytes) - reclaimed + total_delta)
+        log_activity(
+            db,
+            user_id=user.id,
+            action="media.replaced",
+            entity_type=replace_target.media_type,
+            entity_id=str(replace_target.id),
+            summary=f"Replaced {replace_target.media_type} {replace_target.original_filename}",
+            ip_address=get_client_ip(request),
+        )
+        db.commit()
+        db.refresh(replace_target)
+        album_map = get_album_ids_map(db, [replace_target.id])
+        return serialize_media(replace_target, album_ids=album_map.get(replace_target.id, []))
 
     item = MediaItem(
         id=media_id,
@@ -584,16 +759,35 @@ def update_media(
 def trash_media(
     media_id: uuid.UUID,
     request: Request,
+    permanent: bool = Query(default=False),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> MessageResponse:
-    item = (
-        db.query(MediaItem)
-        .filter(MediaItem.id == media_id, MediaItem.user_id == user.id, MediaItem.deleted_at.is_(None))
-        .first()
-    )
+    query = db.query(MediaItem).filter(MediaItem.id == media_id, MediaItem.user_id == user.id)
+    if not permanent:
+        query = query.filter(MediaItem.deleted_at.is_(None))
+    item = query.first()
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media item not found.")
+
+    if permanent:
+        delete_media_files(item)
+        reclaimed = int(item.file_size_bytes) + int(item.thumbnail_size_bytes)
+        user.storage_used_bytes = max(0, int(user.storage_used_bytes) - reclaimed)
+        name = item.original_filename
+        mtype = item.media_type
+        db.delete(item)
+        log_activity(
+            db,
+            user_id=user.id,
+            action="media.permanently_deleted",
+            entity_type=mtype,
+            entity_id=str(media_id),
+            summary=f"Permanently deleted {name}",
+            ip_address=get_client_ip(request),
+        )
+        db.commit()
+        return MessageResponse(message="Permanently deleted.")
 
     item.deleted_at = utcnow()
     log_activity(
@@ -616,15 +810,33 @@ def bulk_trash_media(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> MessageResponse:
-    rows = (
-        db.query(MediaItem)
-        .filter(
-            MediaItem.user_id == user.id,
-            MediaItem.id.in_(payload.media_ids),
-            MediaItem.deleted_at.is_(None),
-        )
-        .all()
+    query = db.query(MediaItem).filter(
+        MediaItem.user_id == user.id,
+        MediaItem.id.in_(payload.media_ids),
     )
+    if not payload.permanent:
+        query = query.filter(MediaItem.deleted_at.is_(None))
+    rows = query.all()
+
+    if payload.permanent:
+        reclaimed = 0
+        for row in rows:
+            delete_media_files(row)
+            reclaimed += int(row.file_size_bytes) + int(row.thumbnail_size_bytes)
+            db.delete(row)
+        user.storage_used_bytes = max(0, int(user.storage_used_bytes) - reclaimed)
+        if rows:
+            log_activity(
+                db,
+                user_id=user.id,
+                action="media.bulk_permanently_deleted",
+                entity_type="media",
+                summary=f"Permanently deleted {len(rows)} item(s)",
+                ip_address=get_client_ip(request),
+            )
+        db.commit()
+        return MessageResponse(message=f"Permanently deleted {len(rows)} item(s).")
+
     now = utcnow()
     for row in rows:
         row.deleted_at = now
@@ -774,8 +986,37 @@ def serve_media_file(
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media item not found.")
 
+    storage = get_storage_provider()
+
     if variant == "thumbnail":
         if not item.thumbnail_key:
+            # Auto-heal missing thumbnails for existing HEIC/photo uploads using pillow-heif.
+            if item.media_type == "photo" and int(item.file_size_bytes) <= 25 * 1024 * 1024:
+                try:
+                    raw_bytes, _ = storage.get_object("originals", item.storage_key)
+                    ext = Path(item.original_filename or "photo.heic").suffix.lstrip(".") or "heic"
+                    prepared = inspect_and_prepare_media(filename=f"heal.{ext}", raw_bytes=raw_bytes)
+                    thumb_bytes: bytes | None = prepared["thumb_bytes"]
+                    if thumb_bytes:
+                        new_thumb_key = f"{item.user_id}/media/{item.id}_thumb.webp"
+                        storage.put_object("thumbnails", new_thumb_key, thumb_bytes, "image/webp")
+                        item.thumbnail_key = new_thumb_key
+                        item.thumbnail_size_bytes = int(item.thumbnail_size_bytes) + len(thumb_bytes)
+                        if not item.width and prepared["width"]:
+                            item.width = prepared["width"]
+                        if not item.height and prepared["height"]:
+                            item.height = prepared["height"]
+                        owner = db.get(User, item.user_id)
+                        if owner is not None:
+                            owner.storage_used_bytes = int(owner.storage_used_bytes) + len(thumb_bytes)
+                        db.commit()
+                        return Response(
+                            content=thumb_bytes,
+                            media_type="image/webp",
+                            headers={"Cache-Control": "private, max-age=86400"},
+                        )
+                except Exception:
+                    pass
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Thumbnail unavailable.")
         bucket_kind = "thumbnails"
         key = item.thumbnail_key
@@ -790,7 +1031,6 @@ def serve_media_file(
         bucket_kind = "originals"
         key = item.storage_key
 
-    storage = get_storage_provider()
     headers: dict[str, str] = {
         "Accept-Ranges": "bytes",
         "Cache-Control": "private, max-age=300",
@@ -799,23 +1039,28 @@ def serve_media_file(
         safe_dl = item.original_filename.replace('"', "")
         headers["Content-Disposition"] = f'attachment; filename="{safe_dl}"'
 
-    # Handle HTTP Range requests cleanly for smooth mobile video seeking & playback.
+    # True byte-range streaming for instant mobile video playback & seeking!
     range_header = request.headers.get("range")
     if range_header and variant in ("original", "preview") and range_header.startswith("bytes="):
         spec = range_header[len("bytes=") :].split(",")[0].strip()
         if "-" in spec:
-            try:
-                data, content_type = storage.get_object(bucket_kind, key)  # type: ignore[arg-type]
-            except FileNotFoundError:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stored file not found.")
-            total_len = len(data)
+            if bucket_kind == "originals" and int(item.file_size_bytes) > 0:
+                total_len = int(item.file_size_bytes)
+            else:
+                head_len = storage.head_object(bucket_kind, key)  # type: ignore[arg-type]
+                if head_len is None:
+                    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stored file not found.")
+                total_len = head_len
+
             start_str, end_str = spec.split("-", 1)
             try:
                 start = int(start_str) if start_str else 0
                 if end_str:
-                    end = int(end_str)
+                    end = min(int(end_str), total_len - 1)
+                    # Also cap very large explicit ranges to stay safely under Vercel's 4.5 MB cap.
+                    if end - start + 1 > 3 * 1024 * 1024:
+                        end = start + 2 * 1024 * 1024 - 1
                 elif total_len > 2 * 1024 * 1024:
-                    # Cap open-ended video ranges to 2 MiB to stay under Vercel's 4.5 MB body limit.
                     end = min(start + 2 * 1024 * 1024 - 1, total_len - 1)
                 else:
                     end = total_len - 1
@@ -826,14 +1071,16 @@ def serve_media_file(
                     status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
                     headers={"Content-Range": f"bytes */{total_len}"},
                 )
-            end = min(end, total_len - 1)
-            chunk = data[start : end + 1]
+            try:
+                chunk, content_type = storage.get_range(bucket_kind, key, start, end)  # type: ignore[arg-type]
+            except FileNotFoundError:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stored file not found.")
             headers["Content-Range"] = f"bytes {start}-{end}/{total_len}"
             headers["Content-Length"] = str(len(chunk))
             return StreamingResponse(
                 io.BytesIO(chunk),
                 status_code=status.HTTP_206_PARTIAL_CONTENT,
-                media_type=content_type,
+                media_type=content_type or item.mime_type,
                 headers=headers,
             )
 
