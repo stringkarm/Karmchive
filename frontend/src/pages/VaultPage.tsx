@@ -3,8 +3,10 @@ import {
   AlertTriangle,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
+  FileText,
   Heart,
   KeyRound,
   Lock,
@@ -53,9 +55,9 @@ import {
 import { cn } from "@/lib/utils";
 
 const CATEGORIES: { id: VaultCategory; label: string }[] = [
+  { id: "secure_note", label: "Private Notes" },
   { id: "login", label: "Logins" },
   { id: "recovery_codes", label: "Recovery Codes" },
-  { id: "secure_note", label: "Secure Notes" },
   { id: "card", label: "Cards" },
   { id: "identity", label: "Identity" },
   { id: "other", label: "Other" },
@@ -99,10 +101,10 @@ export function VaultPage() {
   const [catFilter, setCatFilter] = useState<VaultCategory | "all">("all");
   const [favOnly, setFavOnly] = useState(false);
 
-  // Record modal
+  // Record modal (notes-first, optional credentials)
   const [recOpen, setRecOpen] = useState(false);
   const [editing, setEditing] = useState<VaultItemDecrypted | null>(null);
-  const [recCat, setRecCat] = useState<VaultCategory>("login");
+  const [recCat, setRecCat] = useState<VaultCategory>("secure_note");
   const [recTitle, setRecTitle] = useState("");
   const [recUser, setRecUser] = useState("");
   const [recPass, setRecPass] = useState("");
@@ -111,7 +113,12 @@ export function VaultPage() {
   const [recNotes, setRecNotes] = useState("");
   const [recFav, setRecFav] = useState(false);
   const [recShowPass, setRecShowPass] = useState(false);
+  const [includeCredentials, setIncludeCredentials] = useState(false);
   const [recSaving, setRecSaving] = useState(false);
+
+  // Note preview modal
+  const [previewItem, setPreviewItem] = useState<VaultItemDecrypted | null>(null);
+  const [previewShowSecret, setPreviewShowSecret] = useState(false);
 
   // Password generator dialog
   const [genOpen, setGenOpen] = useState(false);
@@ -137,6 +144,8 @@ export function VaultPage() {
     setRevealedIds(new Set());
     setRecOpen(false);
     setEditing(null);
+    setPreviewItem(null);
+    setPreviewShowSecret(false);
     setUnlockPass("");
     if (!silent) toast.info("Private Vault locked.");
   }, []);
@@ -307,8 +316,17 @@ export function VaultPage() {
   };
 
   const openRecordForm = (item: VaultItemDecrypted | null) => {
+    const hasCreds = Boolean(
+      item &&
+        (item.payload.username ||
+          item.payload.password ||
+          item.payload.url ||
+          item.payload.recovery_codes ||
+          item.category === "login" ||
+          item.category === "recovery_codes")
+    );
     setEditing(item);
-    setRecCat(item?.category || "login");
+    setRecCat(item?.category || "secure_note");
     setRecTitle(item?.payload.title || "");
     setRecUser(item?.payload.username || "");
     setRecPass(item?.payload.password || "");
@@ -316,8 +334,14 @@ export function VaultPage() {
     setRecCodes(item?.payload.recovery_codes || "");
     setRecNotes(item?.payload.notes || "");
     setRecFav(Boolean(item?.is_favorite));
+    setIncludeCredentials(hasCreds);
     setRecShowPass(false);
     setRecOpen(true);
+  };
+
+  const openNotePreview = (item: VaultItemDecrypted) => {
+    setPreviewItem(item);
+    setPreviewShowSecret(false);
   };
 
   const saveRecord = async (e: FormEvent) => {
@@ -327,11 +351,15 @@ export function VaultPage() {
     try {
       const payload: VaultDecryptedPayload = {
         title: recTitle.trim(),
-        username: recUser.trim() || undefined,
-        password: recPass || undefined,
-        url: recUrl.trim() || undefined,
-        recovery_codes: recCodes.trim() || undefined,
         notes: recNotes.trim() || undefined,
+        ...(includeCredentials
+          ? {
+              username: recUser.trim() || undefined,
+              password: recPass || undefined,
+              url: recUrl.trim() || undefined,
+              recovery_codes: recCodes.trim() || undefined,
+            }
+          : {}),
       };
       const encrypted = await encryptVaultPayload(dek, user.id, payload);
       if (editing) {
@@ -345,12 +373,12 @@ export function VaultPage() {
           body: JSON.stringify({ category: recCat, ...encrypted, crypto_version: 1, is_favorite: recFav }),
         });
       }
-      toast.success(editing ? "Encrypted record updated." : "Encrypted record saved.");
+      toast.success(editing ? "Encrypted note updated." : "Encrypted note saved.");
       setRecOpen(false);
       await fetchAndDecryptItems(dek);
       await loadConfig();
     } catch (err) {
-      toast.error(err instanceof ApiError ? err.message : "Could not save vault record.");
+      toast.error(err instanceof ApiError ? err.message : "Could not save vault note.");
     } finally {
       setRecSaving(false);
     }
@@ -359,7 +387,11 @@ export function VaultPage() {
   const deleteRecord = async (id: string) => {
     if (!dek) return;
     await apiRequest(`/vault/items/${id}`, { method: "DELETE" });
-    toast.success("Record permanently deleted.");
+    if (previewItem?.id === id) {
+      setPreviewItem(null);
+      setPreviewShowSecret(false);
+    }
+    toast.success("Note permanently deleted.");
     await fetchAndDecryptItems(dek);
     await loadConfig();
   };
@@ -631,7 +663,7 @@ export function VaultPage() {
           </Button>
           <Button size="sm" onClick={() => openRecordForm(null)}>
             <Plus className="h-4 w-4" />
-            Add record
+            New note
           </Button>
         </div>
       </div>
@@ -654,7 +686,7 @@ export function VaultPage() {
             Favorites
           </button>
         </div>
-        <div className="flex gap-1.5 overflow-x-auto pb-1">
+        <div className="flex flex-wrap gap-1.5">
           <button
             onClick={() => setCatFilter("all")}
             className={cn("px-3 py-1 rounded-md text-xs font-medium border cursor-pointer", catFilter === "all" ? "bg-accent-soft text-accent border-accent/40" : "bg-surface-muted text-muted border-border")}
@@ -665,7 +697,7 @@ export function VaultPage() {
             <button
               key={c.id}
               onClick={() => setCatFilter(c.id)}
-              className={cn("shrink-0 px-3 py-1 rounded-md text-xs font-medium border cursor-pointer", catFilter === c.id ? "bg-accent-soft text-accent border-accent/40" : "bg-surface-muted text-muted border-border")}
+              className={cn("px-3 py-1 rounded-md text-xs font-medium border cursor-pointer", catFilter === c.id ? "bg-accent-soft text-accent border-accent/40" : "bg-surface-muted text-muted border-border")}
             >
               {c.label}
             </button>
@@ -673,21 +705,26 @@ export function VaultPage() {
         </div>
       </div>
 
-      {/* Records */}
+      {/* Notes */}
       {filtered.length === 0 ? (
         <EmptyState
-          icon={<Lock className="h-6 w-6" />}
-          title="No vault records yet"
-          description="Save passwords, usernames, recovery codes, and private notes encrypted directly in your browser."
-          action={<Button onClick={() => openRecordForm(null)}>Add first secret record</Button>}
+          icon={<FileText className="h-6 w-6" />}
+          title="No private notes yet"
+          description="Write encrypted notes, secrets, recovery codes, or attach optional passwords — everything is encrypted locally in your browser."
+          action={<Button onClick={() => openRecordForm(null)}>Create your first encrypted note</Button>}
           className="py-16"
         />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {filtered.map((item) => {
             const revealed = revealedIds.has(item.id);
+            const hasPassword = Boolean(item.payload.password);
             return (
-              <Card key={item.id}>
+              <Card
+                key={item.id}
+                onClick={() => openNotePreview(item)}
+                className="cursor-pointer transition-all hover:border-accent/55 hover:shadow-md"
+              >
                 <CardHeader className="flex-row items-start justify-between gap-2 pb-2">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
@@ -695,21 +732,45 @@ export function VaultPage() {
                       <Badge variant="muted" className="text-[10px]">
                         {CATEGORIES.find((c) => c.id === item.category)?.label || item.category}
                       </Badge>
+                      {hasPassword && (
+                        <Badge variant="default" className="text-[10px] gap-1">
+                          <KeyRound className="h-2.5 w-2.5" />
+                          Password attached
+                        </Badge>
+                      )}
+                      {item.is_favorite && (
+                        <Heart className="h-3.5 w-3.5 fill-danger text-danger shrink-0" />
+                      )}
                     </div>
                     {item.payload.url && <p className="text-xs text-subtle truncate mt-0.5">{item.payload.url}</p>}
                   </div>
-                  <div className="flex gap-1 shrink-0">
-                    <Button size="icon" variant="ghost" onClick={() => openRecordForm(item)}>
+                  <div className="flex gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
+                    <Button size="icon" variant="ghost" onClick={() => openRecordForm(item)} title="Edit note">
                       <Pencil className="h-3.5 w-3.5" />
                     </Button>
-                    <Button size="icon" variant="ghost" className="text-danger" onClick={() => deleteRecord(item.id)}>
+                    <Button size="icon" variant="ghost" className="text-danger" onClick={() => deleteRecord(item.id)} title="Delete note">
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>
                   </div>
                 </CardHeader>
                 <CardContent className="space-y-2.5 text-sm">
+                  {item.payload.notes ? (
+                    <p className="text-sm text-foreground/85 line-clamp-4 whitespace-pre-wrap leading-relaxed">
+                      {item.payload.notes}
+                    </p>
+                  ) : (
+                    !item.payload.username &&
+                    !item.payload.password &&
+                    !item.payload.recovery_codes && (
+                      <p className="text-xs text-subtle italic">Empty note — click to open or edit.</p>
+                    )
+                  )}
+
                   {item.payload.username && (
-                    <div className="flex items-center justify-between gap-2 rounded-lg bg-surface-muted/50 px-3 py-2 border border-border/60">
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="flex items-center justify-between gap-2 rounded-lg bg-surface-muted/50 px-3 py-2 border border-border/60"
+                    >
                       <div className="min-w-0">
                         <p className="text-[10px] uppercase tracking-wider text-subtle">Username</p>
                         <p className="text-xs font-medium truncate">{item.payload.username}</p>
@@ -720,7 +781,10 @@ export function VaultPage() {
                     </div>
                   )}
                   {item.payload.password && (
-                    <div className="flex items-center justify-between gap-2 rounded-lg bg-surface-muted/50 px-3 py-2 border border-border/60">
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="flex items-center justify-between gap-2 rounded-lg bg-surface-muted/50 px-3 py-2 border border-border/60"
+                    >
                       <div className="min-w-0">
                         <p className="text-[10px] uppercase tracking-wider text-subtle">Password</p>
                         <p className="text-xs font-mono truncate">
@@ -749,13 +813,11 @@ export function VaultPage() {
                     </div>
                   )}
                   {item.payload.recovery_codes && (
-                    <pre className="rounded-lg bg-surface-muted/50 p-2.5 text-[11px] font-mono overflow-x-auto border border-border/60">
-                      {revealed ? item.payload.recovery_codes : "••••-•••• (click eye on password or edit to view)"}
-                    </pre>
+                    <p className="text-[11px] font-mono text-muted rounded-lg bg-surface-muted/50 px-3 py-2 border border-border/60 truncate">
+                      {revealed ? item.payload.recovery_codes : "Recovery codes attached — click note to view"}
+                    </p>
                   )}
-                  {item.payload.notes && (
-                    <p className="text-xs text-muted line-clamp-2 whitespace-pre-wrap">{item.payload.notes}</p>
-                  )}
+                  <p className="text-[11px] text-subtle pt-1">Click to open full note preview →</p>
                 </CardContent>
               </Card>
             );
@@ -804,71 +866,327 @@ export function VaultPage() {
         </DialogContent>
       </Dialog>
 
-      {/* Add/Edit Record Dialog */}
+      {/* Full Note Preview Dialog */}
+      <Dialog
+        open={Boolean(previewItem)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPreviewItem(null);
+            setPreviewShowSecret(false);
+          }
+        }}
+      >
+        <DialogContent className="max-w-2xl">
+          {previewItem && (
+            <>
+              <DialogHeader>
+                <div className="flex items-center gap-2 flex-wrap mb-1">
+                  <Badge variant="muted" className="text-[10px]">
+                    {CATEGORIES.find((c) => c.id === previewItem.category)?.label || previewItem.category}
+                  </Badge>
+                  {previewItem.payload.password && (
+                    <Badge variant="default" className="text-[10px] gap-1">
+                      <KeyRound className="h-2.5 w-2.5" />
+                      Password attached
+                    </Badge>
+                  )}
+                  {previewItem.is_favorite && (
+                    <Badge variant="danger" className="text-[10px] gap-1">
+                      <Heart className="h-2.5 w-2.5 fill-current" />
+                      Favorite
+                    </Badge>
+                  )}
+                </div>
+                <DialogTitle className="text-2xl sm:text-3xl leading-snug break-words">
+                  {previewItem.payload.title}
+                </DialogTitle>
+                <DialogDescription>
+                  Updated{" "}
+                  {new Date(previewItem.updated_at).toLocaleString("en-US", {
+                    month: "short",
+                    day: "numeric",
+                    year: "numeric",
+                    hour: "numeric",
+                    minute: "2-digit",
+                  })}
+                </DialogDescription>
+              </DialogHeader>
+
+              <div className="space-y-4">
+                <div className="rounded-xl border border-border bg-surface-muted/35 p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-subtle">
+                      Note
+                    </span>
+                    {previewItem.payload.notes && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-7 px-2 text-xs"
+                        onClick={() => copySecret(previewItem.payload.notes, "Note")}
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                        Copy note
+                      </Button>
+                    )}
+                  </div>
+                  {previewItem.payload.notes ? (
+                    <div className="max-h-[42dvh] overflow-y-auto whitespace-pre-wrap text-sm sm:text-[15px] leading-relaxed text-foreground pr-1">
+                      {previewItem.payload.notes}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-subtle italic py-2">
+                      No note body added for this entry.
+                    </p>
+                  )}
+                </div>
+
+                {(previewItem.payload.username ||
+                  previewItem.payload.password ||
+                  previewItem.payload.url ||
+                  previewItem.payload.recovery_codes) && (
+                  <div className="space-y-2.5">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-subtle">
+                      Attached Credentials
+                    </p>
+                    {previewItem.payload.username && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg bg-surface-muted/50 px-3 py-2.5 border border-border/60">
+                        <div className="min-w-0">
+                          <p className="text-[10px] uppercase tracking-wider text-subtle">Username / Email</p>
+                          <p className="text-sm font-medium break-all">{previewItem.payload.username}</p>
+                        </div>
+                        <Button size="icon" variant="ghost" onClick={() => copySecret(previewItem.payload.username, "Username")}>
+                          <Copy className="h-4 w-4" />
+                        </Button>
+                      </div>
+                    )}
+                    {previewItem.payload.password && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg bg-surface-muted/50 px-3 py-2.5 border border-border/60">
+                        <div className="min-w-0">
+                          <p className="text-[10px] uppercase tracking-wider text-subtle">Password / Secret</p>
+                          <p className="text-sm font-mono break-all">
+                            {previewShowSecret ? previewItem.payload.password : "••••••••••••••••"}
+                          </p>
+                        </div>
+                        <div className="flex gap-1 shrink-0">
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            onClick={() => setPreviewShowSecret((v) => !v)}
+                            aria-label={previewShowSecret ? "Hide password" : "Show password"}
+                          >
+                            {previewShowSecret ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                          </Button>
+                          <Button size="icon" variant="ghost" onClick={() => copySecret(previewItem.payload.password, "Password")}>
+                            <Copy className="h-4 w-4" />
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                    {previewItem.payload.url && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg bg-surface-muted/50 px-3 py-2.5 border border-border/60">
+                        <div className="min-w-0">
+                          <p className="text-[10px] uppercase tracking-wider text-subtle">Website</p>
+                          <a
+                            href={previewItem.payload.url.startsWith("http") ? previewItem.payload.url : `https://${previewItem.payload.url}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-sm text-foreground underline underline-offset-4 break-all inline-flex items-center gap-1"
+                          >
+                            {previewItem.payload.url}
+                            <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                          </a>
+                        </div>
+                      </div>
+                    )}
+                    {previewItem.payload.recovery_codes && (
+                      <div className="rounded-lg bg-surface-muted/50 p-3 border border-border/60 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="text-[10px] uppercase tracking-wider text-subtle">Recovery Codes</p>
+                          <div className="flex gap-1">
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 px-2 text-xs"
+                              onClick={() => setPreviewShowSecret((v) => !v)}
+                            >
+                              {previewShowSecret ? "Hide" : "Reveal"}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 px-2 text-xs"
+                              onClick={() => copySecret(previewItem.payload.recovery_codes, "Recovery codes")}
+                            >
+                              <Copy className="h-3 w-3" />
+                              Copy
+                            </Button>
+                          </div>
+                        </div>
+                        <pre className="text-xs font-mono whitespace-pre-wrap break-all">
+                          {previewShowSecret ? previewItem.payload.recovery_codes : "••••-•••• ••••-••••"}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    className="text-danger hover:bg-danger-soft"
+                    onClick={() => void deleteRecord(previewItem.id)}
+                  >
+                    <Trash2 className="h-4 w-4" />
+                    Delete
+                  </Button>
+                  <div className="flex gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => {
+                        const target = previewItem;
+                        setPreviewItem(null);
+                        setPreviewShowSecret(false);
+                        openRecordForm(target);
+                      }}
+                    >
+                      <Pencil className="h-4 w-4" />
+                      Edit note
+                    </Button>
+                    <Button
+                      type="button"
+                      onClick={() => {
+                        setPreviewItem(null);
+                        setPreviewShowSecret(false);
+                      }}
+                    >
+                      Close
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Add/Edit Note Dialog */}
       <Dialog open={recOpen} onOpenChange={setRecOpen}>
         <DialogContent className="max-w-lg">
           <DialogHeader>
-            <DialogTitle>{editing ? "Edit encrypted record" : "Add encrypted record"}</DialogTitle>
-            <DialogDescription>Encrypted in your browser before leaving this device.</DialogDescription>
+            <DialogTitle>{editing ? "Edit private note" : "New private note"}</DialogTitle>
+            <DialogDescription>
+              Encrypted locally in your browser before saving — passwords are optional.
+            </DialogDescription>
           </DialogHeader>
-          <form onSubmit={saveRecord} className="space-y-3.5">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <form onSubmit={saveRecord} className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="space-y-1.5 sm:col-span-2">
+                <Label>Title</Label>
+                <Input
+                  value={recTitle}
+                  onChange={(e) => setRecTitle(e.target.value)}
+                  placeholder="Note title…"
+                  required
+                />
+              </div>
               <div className="space-y-1.5">
                 <Label>Category</Label>
-                <select value={recCat} onChange={(e) => setRecCat(e.target.value as VaultCategory)} className="flex h-10 w-full rounded-lg border border-border bg-surface px-3 text-sm">
-                  {CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
+                <select
+                  value={recCat}
+                  onChange={(e) => {
+                    const next = e.target.value as VaultCategory;
+                    setRecCat(next);
+                    if (next === "login" || next === "recovery_codes") {
+                      setIncludeCredentials(true);
+                    }
+                  }}
+                  className="flex h-10 w-full rounded-lg border border-border bg-surface px-3 text-sm"
+                >
+                  {CATEGORIES.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.label}
+                    </option>
+                  ))}
                 </select>
               </div>
-              <div className="space-y-1.5">
-                <Label>Title</Label>
-                <Input value={recTitle} onChange={(e) => setRecTitle(e.target.value)} placeholder="e.g., Primary Gmail" required />
-              </div>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <Label>Username / Email</Label>
-                <Input value={recUser} onChange={(e) => setRecUser(e.target.value)} />
-              </div>
-              <div className="space-y-1.5">
-                <Label>Website / URL</Label>
-                <Input value={recUrl} onChange={(e) => setRecUrl(e.target.value)} placeholder="https://…" />
-              </div>
-            </div>
+
             <div className="space-y-1.5">
-              <Label>Password / Secret</Label>
-              <div className="flex gap-2">
-                <Input
-                  type={recShowPass ? "text" : "password"}
-                  value={recPass}
-                  onChange={(e) => setRecPass(e.target.value)}
-                  className="font-mono"
+              <Label>Private Note</Label>
+              <Textarea
+                value={recNotes}
+                onChange={(e) => setRecNotes(e.target.value)}
+                placeholder="Write your private note, thoughts, PINs, or secrets…"
+                className="min-h-[180px] leading-relaxed"
+              />
+            </div>
+
+            <div className="rounded-xl border border-border bg-surface-muted/35 p-3.5 space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <Label htmlFor="v-inc-creds" className="cursor-pointer font-medium">
+                    Attach password or login details
+                  </Label>
+                  <p className="text-[11px] text-subtle">Optional — turn on if you want to store a password with this note.</p>
+                </div>
+                <Switch
+                  id="v-inc-creds"
+                  checked={includeCredentials}
+                  onCheckedChange={setIncludeCredentials}
                 />
-                <Button type="button" variant="outline" size="icon" onClick={() => setRecShowPass((v) => !v)}>
-                  {recShowPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="icon"
-                  title="Generate strong password"
-                  onClick={() => {
-                    const pw = generateStrongPassword({ length: 20, uppercase: true, lowercase: true, digits: true, symbols: true, excludeAmbiguous: true });
-                    setRecPass(pw);
-                    setRecShowPass(true);
-                  }}
-                >
-                  <RefreshCw className="h-4 w-4" />
-                </Button>
               </div>
+
+              {includeCredentials && (
+                <div className="space-y-3 pt-2 border-t border-border/70">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <Label>Username / Email</Label>
+                      <Input value={recUser} onChange={(e) => setRecUser(e.target.value)} />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label>Website / URL</Label>
+                      <Input value={recUrl} onChange={(e) => setRecUrl(e.target.value)} placeholder="https://…" />
+                    </div>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>Password / Secret</Label>
+                    <div className="flex gap-2">
+                      <Input
+                        type={recShowPass ? "text" : "password"}
+                        value={recPass}
+                        onChange={(e) => setRecPass(e.target.value)}
+                        className="font-mono"
+                      />
+                      <Button type="button" variant="outline" size="icon" onClick={() => setRecShowPass((v) => !v)}>
+                        {recShowPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="icon"
+                        title="Generate strong password"
+                        onClick={() => {
+                          const pw = generateStrongPassword({ length: 20, uppercase: true, lowercase: true, digits: true, symbols: true, excludeAmbiguous: true });
+                          setRecPass(pw);
+                          setRecShowPass(true);
+                        }}
+                      >
+                        <RefreshCw className="h-4 w-4" />
+                      </Button>
+                    </div>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>Recovery codes (optional)</Label>
+                    <Textarea value={recCodes} onChange={(e) => setRecCodes(e.target.value)} className="font-mono text-xs min-h-[70px]" />
+                  </div>
+                </div>
+              )}
             </div>
-            <div className="space-y-1.5">
-              <Label>Recovery codes (optional)</Label>
-              <Textarea value={recCodes} onChange={(e) => setRecCodes(e.target.value)} className="font-mono text-xs min-h-[70px]" />
-            </div>
-            <div className="space-y-1.5">
-              <Label>Confidential notes</Label>
-              <Textarea value={recNotes} onChange={(e) => setRecNotes(e.target.value)} className="min-h-[80px]" />
-            </div>
+
             <div className="flex items-center justify-between">
               <Label htmlFor="v-fav" className="cursor-pointer">Favorite</Label>
               <Switch id="v-fav" checked={recFav} onCheckedChange={setRecFav} />
