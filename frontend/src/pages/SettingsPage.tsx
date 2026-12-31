@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { AlertTriangle, Archive, Camera, Download, LogOut, Trash2, Upload } from "lucide-react";
+import { AlertTriangle, Archive, Camera, CheckCircle2, LogOut, Smartphone, Trash2, Upload } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -16,6 +16,7 @@ import {
 import { UserAvatar } from "@/components/ui/empty-and-avatar";
 import { Input, Label, Textarea } from "@/components/ui/input";
 import { useAuth } from "@/contexts/AuthContext";
+import { usePwaInstall } from "@/contexts/PwaInstallContext";
 import { useTheme } from "@/contexts/ThemeContext";
 import { apiRequest, ApiError } from "@/lib/api";
 import type { AccentColor, LayoutDensity, ThemeMode, User } from "@/lib/types";
@@ -45,6 +46,7 @@ const TIMEZONES = [
 
 export function SettingsPage() {
   const { user, avatarBlobUrl, updateUserState, refreshAvatar, logout } = useAuth();
+  const { isStandalone, triggerInstall } = usePwaInstall();
   const { applyPreferences } = useTheme();
   const navigate = useNavigate();
   const fileRef = useRef<HTMLInputElement>(null);
@@ -62,17 +64,6 @@ export function SettingsPage() {
   const [deletePassword, setDeletePassword] = useState("");
   const [deleteConfirm, setDeleteConfirm] = useState("");
   const [deleting, setDeleting] = useState(false);
-
-  // Optional PWA install prompt
-  const [installEvent, setInstallEvent] = useState<(Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> }) | null>(null);
-  useEffect(() => {
-    const handler = (e: Event) => {
-      e.preventDefault();
-      setInstallEvent(e as Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> });
-    };
-    window.addEventListener("beforeinstallprompt", handler);
-    return () => window.removeEventListener("beforeinstallprompt", handler);
-  }, []);
 
   if (!user) return null;
 
@@ -527,17 +518,15 @@ export function SettingsPage() {
                   Open Backup &amp; Export Center
                 </Button>
               </Link>
-              {installEvent && (
-                <Button
-                  variant="outline"
-                  onClick={async () => {
-                    await installEvent.prompt();
-                    await installEvent.userChoice;
-                    setInstallEvent(null);
-                  }}
-                >
-                  <Download className="h-4 w-4" />
-                  Install KARMCHIVE App
+              {isStandalone ? (
+                <Badge className="h-9 px-3 inline-flex items-center gap-1.5">
+                  <CheckCircle2 className="h-3.5 w-3.5 text-success" />
+                  Mobile App Installed
+                </Badge>
+              ) : (
+                <Button variant="outline" onClick={() => void triggerInstall()}>
+                  <Smartphone className="h-4 w-4" />
+                  Install on Phone (Android &amp; iOS)
                 </Button>
               )}
               <Button variant="outline" onClick={async () => { await logout(); navigate("/login"); }}>

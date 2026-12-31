@@ -2,8 +2,16 @@
 // Strictly caches ONLY static application shell assets for faster loading and offline shell view.
 // NEVER caches /api/* requests, /vault routes, signed media URLs, documents, or backups.
 
-const CACHE_NAME = "karmchive-shell-v1";
-const SHELL_ASSETS = ["/", "/index.html", "/favicon.svg", "/manifest.webmanifest"];
+const CACHE_NAME = "karmchive-shell-v2";
+const SHELL_ASSETS = [
+  "/",
+  "/index.html",
+  "/favicon.svg",
+  "/manifest.webmanifest",
+  "/icons/icon-192.png",
+  "/icons/icon-512.png",
+  "/icons/apple-touch-icon.png",
+];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -48,6 +56,7 @@ self.addEventListener("fetch", (event) => {
   // Only cache static shell & Vite build assets.
   const isStaticAsset =
     url.pathname.startsWith("/assets/") ||
+    url.pathname.startsWith("/icons/") ||
     url.pathname === "/favicon.svg" ||
     url.pathname === "/manifest.webmanifest";
 

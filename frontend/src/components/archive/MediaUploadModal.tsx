@@ -15,6 +15,15 @@ import type { Album, MediaItem } from "@/lib/types";
 import { cn, formatBytes } from "@/lib/utils";
 
 const ALLOWED_EXTS = [".jpg", ".jpeg", ".png", ".webp", ".heic", ".mp4", ".mov"];
+const ALLOWED_MIME_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/heic",
+  "image/heif",
+  "video/mp4",
+  "video/quicktime",
+]);
 const VIDEO_EXTS = [".mp4", ".mov"];
 
 interface QueuedFile {
@@ -136,12 +145,14 @@ export function MediaUploadModal({
     for (const file of incoming) {
       const lower = file.name.toLowerCase();
       const ext = lower.includes(".") ? lower.slice(lower.lastIndexOf(".")) : "";
-      if (!ALLOWED_EXTS.includes(ext)) {
+      const mime = (file.type || "").toLowerCase();
+      if (!ALLOWED_EXTS.includes(ext) && !ALLOWED_MIME_TYPES.has(mime)) {
         toast.error(`Skipped “${file.name}” — unsupported file type.`);
         continue;
       }
-      const isVideo = VIDEO_EXTS.includes(ext);
-      const previewUrl = !isVideo && ext !== ".heic" ? URL.createObjectURL(file) : null;
+      const isVideo = VIDEO_EXTS.includes(ext) || mime.startsWith("video/");
+      const isHeic = ext === ".heic" || mime === "image/heic" || mime === "image/heif";
+      const previewUrl = !isVideo && !isHeic ? URL.createObjectURL(file) : null;
       additions.push({
         id: `${file.name}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         file,
@@ -260,10 +271,10 @@ export function MediaUploadModal({
 
   const acceptAttr =
     initialFilter === "photo"
-      ? ".jpg,.jpeg,.png,.webp,.heic"
+      ? "image/*,.jpg,.jpeg,.png,.webp,.heic"
       : initialFilter === "video"
-        ? ".mp4,.mov"
-        : ALLOWED_EXTS.join(",");
+        ? "video/*,.mp4,.mov"
+        : `image/*,video/*,${ALLOWED_EXTS.join(",")}`;
 
   const readyCount = queue.filter((q) => q.status === "ready" || q.status === "error" || q.status === "cancelled").length;
 

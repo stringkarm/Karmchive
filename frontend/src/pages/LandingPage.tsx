@@ -9,12 +9,14 @@ import {
   MailOpen,
   MapPin,
   ShieldCheck,
+  Smartphone,
   Sparkles,
   Users,
 } from "lucide-react";
 import { KarmchiveLogo } from "@/components/brand/KarmchiveLogo";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { usePwaInstall } from "@/contexts/PwaInstallContext";
 
 const PILLARS = [
   { icon: Image, title: "Photos & Videos", text: "Original-quality media preserved alongside fast thumbnails." },
@@ -28,9 +30,11 @@ const PILLARS = [
 ];
 
 export function LandingPage() {
+  const { isStandalone, triggerInstall } = usePwaInstall();
+
   return (
     <div className="min-h-screen bg-background paper-grain text-foreground flex flex-col">
-      <header className="w-full max-w-6xl mx-auto px-6 h-20 flex items-center justify-between">
+      <header className="w-full max-w-6xl mx-auto px-6 pt-[env(safe-area-inset-top)] min-h-20 flex items-center justify-between">
         <KarmchiveLogo size="md" />
         <div className="flex items-center gap-3">
           <Button variant="ghost" asChild>
@@ -67,6 +71,18 @@ export function LandingPage() {
               <Link to="/login">Sign in to KARMCHIVE</Link>
             </Button>
           </div>
+          {!isStandalone && (
+            <div className="mt-4">
+              <button
+                type="button"
+                onClick={() => void triggerInstall()}
+                className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface px-4 py-1.5 text-xs font-medium text-foreground hover:bg-surface-muted transition-colors cursor-pointer"
+              >
+                <Smartphone className="h-3.5 w-3.5 text-accent" />
+                Install on Android &amp; iOS (Free Web App)
+              </button>
+            </div>
+          )}
           <div className="mt-7 flex flex-wrap items-center justify-center gap-5 text-xs text-subtle">
             <span className="inline-flex items-center gap-1.5">
               <ShieldCheck className="h-4 w-4 text-accent" />

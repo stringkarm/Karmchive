@@ -2,7 +2,9 @@ import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { Toaster } from "sonner";
 import { LoadingScreen } from "@/components/brand/LoadingScreen";
 import { AppShell } from "@/components/layout/AppShell";
+import { InstallAppModal } from "@/components/pwa/InstallAppModal";
 import { AuthProvider, useAuth } from "@/contexts/AuthContext";
+import { PwaInstallProvider } from "@/contexts/PwaInstallContext";
 import { ThemeProvider } from "@/contexts/ThemeContext";
 import { ALL_NAV_ITEMS } from "@/lib/navigation";
 import { AlbumDetailPage } from "@/pages/AlbumDetailPage";
@@ -274,10 +276,17 @@ export default function App() {
   return (
     <ThemeProvider>
       <AuthProvider>
-        <BrowserRouter>
-          <AppRoutes />
-          <Toaster richColors position="bottom-right" toastOptions={{ className: "mb-14 lg:mb-0" }} />
-        </BrowserRouter>
+        <PwaInstallProvider>
+          <BrowserRouter>
+            <AppRoutes />
+            <InstallAppModal />
+            <Toaster
+              richColors
+              position="bottom-right"
+              toastOptions={{ className: "mb-[calc(4.5rem+env(safe-area-inset-bottom))] lg:mb-0" }}
+            />
+          </BrowserRouter>
+        </PwaInstallProvider>
       </AuthProvider>
     </ThemeProvider>
   );

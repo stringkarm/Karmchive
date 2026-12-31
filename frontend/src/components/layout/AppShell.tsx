@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
-import { LogOut, Menu, Moon, PanelLeftClose, PanelLeftOpen, Search, Settings, Sun, WifiOff, X } from "lucide-react";
+import { Download, LogOut, Menu, Moon, PanelLeftClose, PanelLeftOpen, Search, Settings, Smartphone, Sun, WifiOff, X } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { GlobalSearchModal } from "@/components/archive/GlobalSearchModal";
 import { KarmchiveLogo } from "@/components/brand/KarmchiveLogo";
@@ -8,6 +8,7 @@ import { NotificationsPopover } from "@/components/layout/NotificationsPopover";
 import { Button } from "@/components/ui/button";
 import { UserAvatar } from "@/components/ui/empty-and-avatar";
 import { useAuth } from "@/contexts/AuthContext";
+import { usePwaInstall } from "@/contexts/PwaInstallContext";
 import { useTheme } from "@/contexts/ThemeContext";
 import { ALL_NAV_ITEMS, NAV_GROUPS } from "@/lib/navigation";
 import { cn } from "@/lib/utils";
@@ -15,6 +16,8 @@ import { apiRequest } from "@/lib/api";
 
 export function AppShell({ children }: { children: ReactNode }) {
   const { user, avatarBlobUrl, logout, updateUserState } = useAuth();
+  const { isStandalone, canPromptNative, bannerDismissed, dismissBanner, triggerInstall } =
+    usePwaInstall();
   const { resolvedTheme, setTheme } = useTheme();
   const navigate = useNavigate();
   const location = useLocation();
@@ -187,9 +190,10 @@ export function AppShell({ children }: { children: ReactNode }) {
       </aside>
 
       {/* Main Column */}
-      <div className="flex-1 flex flex-col min-w-0 pb-18 lg:pb-0">
+      <div className="flex-1 flex flex-col min-w-0 pb-[calc(4.75rem+env(safe-area-inset-bottom))] lg:pb-0">
         {/* Topbar */}
-        <header className="sticky top-0 z-30 h-16 border-b border-border bg-surface/90 backdrop-blur-md px-4 lg:px-8 flex items-center justify-between gap-4">
+        <header className="sticky top-0 z-30 border-b border-border bg-surface/90 backdrop-blur-md pt-[env(safe-area-inset-top)]">
+          <div className="min-h-16 px-4 lg:px-8 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <button
               onClick={() => setMobileMenuOpen(true)}
@@ -263,7 +267,48 @@ export function AppShell({ children }: { children: ReactNode }) {
               Sign out
             </Button>
           </div>
+          </div>
         </header>
+
+        {/* Mobile / PWA Install Banner */}
+        {!isStandalone && !bannerDismissed && (
+          <div
+            className={cn(
+              "border-b border-border bg-surface-muted/80 px-4 py-2.5 flex items-center justify-between gap-3",
+              !canPromptNative && "lg:hidden"
+            )}
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <img
+                src="/icons/icon-192.png"
+                alt="KARMCHIVE"
+                className="h-8 w-8 rounded-lg border border-border shrink-0"
+              />
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-foreground truncate">
+                  Get KARMCHIVE on your phone
+                </p>
+                <p className="text-[11px] text-muted truncate">
+                  Free full-screen app for Android &amp; iOS
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Button size="sm" onClick={() => void triggerInstall()} className="h-8 px-3 text-xs">
+                <Download className="h-3.5 w-3.5" />
+                Install
+              </Button>
+              <button
+                type="button"
+                onClick={dismissBanner}
+                className="p-1.5 rounded-md text-muted hover:bg-surface hover:text-foreground cursor-pointer"
+                aria-label="Dismiss install banner"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Offline Banner */}
         {isOffline && (
@@ -280,34 +325,36 @@ export function AppShell({ children }: { children: ReactNode }) {
       </div>
 
       {/* Mobile Bottom Navigation */}
-      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-16 bg-surface/95 backdrop-blur-md border-t border-border grid grid-cols-5">
-        {mobilePrimary.map((item) => {
-          const Icon = item.icon;
-          return (
-            <NavLink
-              key={item.path}
-              to={item.path}
-              className={({ isActive }) =>
-                cn(
-                  "flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors",
-                  isActive ? "text-accent" : "text-muted"
-                )
-              }
-            >
-              <Icon className="h-4.5 w-4.5" />
-              <span className="truncate max-w-[64px]">
-                {item.label === "Photos & Videos" ? "Archive" : item.label}
-              </span>
-            </NavLink>
-          );
-        })}
-        <button
-          onClick={() => setMobileMenuOpen(true)}
-          className="flex flex-col items-center justify-center gap-1 text-[11px] font-medium text-muted cursor-pointer"
-        >
-          <Menu className="h-4.5 w-4.5" />
-          <span>More</span>
-        </button>
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-surface/95 backdrop-blur-md border-t border-border pb-[env(safe-area-inset-bottom)] select-none">
+        <div className="h-16 grid grid-cols-5">
+          {mobilePrimary.map((item) => {
+            const Icon = item.icon;
+            return (
+              <NavLink
+                key={item.path}
+                to={item.path}
+                className={({ isActive }) =>
+                  cn(
+                    "flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors",
+                    isActive ? "text-accent" : "text-muted"
+                  )
+                }
+              >
+                <Icon className="h-4.5 w-4.5" />
+                <span className="truncate max-w-[64px]">
+                  {item.label === "Photos & Videos" ? "Archive" : item.label}
+                </span>
+              </NavLink>
+            );
+          })}
+          <button
+            onClick={() => setMobileMenuOpen(true)}
+            className="flex flex-col items-center justify-center gap-1 text-[11px] font-medium text-muted cursor-pointer"
+          >
+            <Menu className="h-4.5 w-4.5" />
+            <span>More</span>
+          </button>
+        </div>
       </nav>
 
       {/* Mobile Drawer */}
@@ -328,7 +375,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               transition={{ type: "spring", stiffness: 360, damping: 36 }}
               className="lg:hidden fixed inset-y-0 left-0 z-50 w-[280px] max-w-[85vw] bg-surface border-r border-border flex flex-col"
             >
-              <div className="h-16 px-4 border-b border-border flex items-center justify-between">
+              <div className="min-h-16 pt-[env(safe-area-inset-top)] px-4 border-b border-border flex items-center justify-between">
                 <KarmchiveLogo size="sm" />
                 <button
                   onClick={() => setMobileMenuOpen(false)}
@@ -339,7 +386,21 @@ export function AppShell({ children }: { children: ReactNode }) {
                 </button>
               </div>
               {renderNavLinks(false, () => setMobileMenuOpen(false))}
-              <div className="p-3 border-t border-border space-y-2">
+              <div className="p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] border-t border-border space-y-2">
+                {!isStandalone && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    className="w-full"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      void triggerInstall();
+                    }}
+                  >
+                    <Smartphone className="h-3.5 w-3.5" />
+                    Install Mobile App
+                  </Button>
+                )}
                 <div className="flex items-center gap-2.5 p-2 rounded-lg bg-surface-muted/60">
                   <UserAvatar
                     src={avatarBlobUrl}

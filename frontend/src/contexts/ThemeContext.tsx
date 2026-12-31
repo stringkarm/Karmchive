@@ -53,6 +53,10 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     root.classList.toggle("dark", resolvedTheme === "dark");
     root.setAttribute("data-accent", accentColor);
     root.setAttribute("data-density", layoutDensity);
+    const metaTheme = document.getElementById("karmchive-theme-color");
+    if (metaTheme) {
+      metaTheme.setAttribute("content", resolvedTheme === "dark" ? "#0A0A0A" : "#FAFAFA");
+    }
     localStorage.setItem(STORAGE_THEME, theme);
     localStorage.setItem(STORAGE_ACCENT, accentColor);
     localStorage.setItem(STORAGE_DENSITY, layoutDensity);

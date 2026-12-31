@@ -1,24 +1,61 @@
 {
+  "id": "/",
   "name": "KARMCHIVE — Personal Digital Memory Archive",
   "short_name": "KARMCHIVE",
   "description": "Your life, your stories, your memories — kept forever.",
   "start_url": "/dashboard",
   "scope": "/",
   "display": "standalone",
+  "orientation": "any",
+  "categories": ["lifestyle", "photo", "productivity"],
   "background_color": "#FAFAFA",
   "theme_color": "#111111",
   "icons": [
     {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
       "src": "/favicon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "purpose": "any"
     }
   ],
   "shortcuts": [
-    { "name": "Photos & Videos", "url": "/media" },
-    { "name": "Journal", "url": "/journal" },
-    { "name": "Calendar", "url": "/calendar" },
-    { "name": "KARMCHIVE Recap", "url": "/recap" }
+    {
+      "name": "Photos & Videos",
+      "url": "/media",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Journal",
+      "url": "/journal",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Calendar",
+      "url": "/calendar",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "KARMCHIVE Recap",
+      "url": "/recap",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
   ]
 }
