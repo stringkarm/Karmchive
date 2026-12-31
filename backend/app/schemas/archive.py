@@ -54,6 +54,22 @@ class BulkFavoriteRequest(BaseModel):
     is_favorite: bool
 
 
+class DirectUploadInitRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    mime_type: str | None = Field(default=None, max_length=120)
+    file_size_bytes: int = Field(..., ge=1)
+    album_id: UUID | None = None
+
+
+class DirectUploadInitResponse(BaseModel):
+    mode: Literal["vercel_blob", "proxy"]
+    media_id: UUID | None = None
+    storage_key: str | None = None
+    pathname: str | None = None
+    mime_type: str | None = None
+    upload_grant_token: str | None = None
+
+
 class AlbumCreateRequest(BaseModel):
     title: str = Field(..., min_length=1, max_length=160)
     description: str | None = Field(default=None, max_length=2000)

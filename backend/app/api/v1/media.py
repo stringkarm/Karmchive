@@ -1,7 +1,9 @@
 import io
+import os
 import uuid
 import zipfile
 from datetime import datetime
+from pathlib import Path
 from typing import Literal
 
 from fastapi import (
@@ -21,23 +23,29 @@ from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
 from app.api.deps import bearer_scheme, get_client_ip, get_current_user
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import decode_token, ensure_utc, utcnow, verify_media_signature
-from app.core.storage import get_storage_provider
+from app.core.storage import VercelBlobStorageProvider, get_storage_provider
 from app.models.archive import Album, AlbumMedia, MediaItem
 from app.models.user import User, UserSession
 from app.schemas.archive import (
     BulkFavoriteRequest,
     BulkMediaIdsRequest,
+    DirectUploadInitRequest,
+    DirectUploadInitResponse,
     MediaItemResponse,
     MediaListResponse,
     UpdateMediaRequest,
 )
 from app.schemas.auth import MessageResponse
 from app.services.media_service import (
+    build_poster_thumbnail,
+    create_blob_upload_grant,
     get_album_ids_map,
     inspect_and_prepare_media,
     normalize_tags,
+    resolve_upload_extension_and_type,
     serialize_media,
 )
 from app.services.user_service import log_activity
@@ -151,6 +159,241 @@ async def upload_media(
         taken_at=parsed_taken_at,
         location_label=(location_label.strip()[:200] if location_label and location_label.strip() else None),
         is_favorite=bool(is_favorite),
+    )
+    db.add(item)
+    user.storage_used_bytes = int(user.storage_used_bytes) + total_delta
+
+    album_ids: list[uuid.UUID] = []
+    if target_album is not None:
+        db.flush()
+        max_pos = (
+            db.query(AlbumMedia.position)
+            .filter(AlbumMedia.album_id == target_album.id)
+            .order_by(AlbumMedia.position.desc())
+            .first()
+        )
+        next_pos = (max_pos[0] + 1) if max_pos else 0
+        db.add(AlbumMedia(album_id=target_album.id, media_id=item.id, position=next_pos))
+        album_ids.append(target_album.id)
+
+    log_activity(
+        db,
+        user_id=user.id,
+        action="media.uploaded",
+        entity_type=item.media_type,
+        entity_id=str(item.id),
+        summary=f"Uploaded {item.media_type} {item.original_filename}",
+        ip_address=get_client_ip(request),
+    )
+    db.commit()
+    db.refresh(item)
+    return serialize_media(item, album_ids=album_ids)
+
+
+@router.post("/direct/init", response_model=DirectUploadInitResponse)
+def init_direct_upload(
+    payload: DirectUploadInitRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DirectUploadInitResponse:
+    settings = get_settings()
+
+    if payload.album_id is not None:
+        album = (
+            db.query(Album)
+            .filter(Album.id == payload.album_id, Album.user_id == user.id, Album.deleted_at.is_(None))
+            .first()
+        )
+        if album is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target album not found.")
+
+    ext, media_type, resolved_mime = resolve_upload_extension_and_type(
+        payload.filename,
+        payload.mime_type,
+    )
+    max_allowed = (
+        settings.MAX_VIDEO_SIZE_BYTES if media_type == "video" else settings.MAX_PHOTO_SIZE_BYTES
+    )
+    if payload.file_size_bytes > max_allowed:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"{media_type.capitalize()} exceeds maximum size of {max_allowed // (1024 * 1024)} MB.",
+        )
+    if int(user.storage_used_bytes) + payload.file_size_bytes > int(user.storage_quota_bytes):
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Storage quota exceeded. Delete unused items or free space before uploading.",
+        )
+
+    storage = get_storage_provider()
+    can_direct_blob = isinstance(storage, VercelBlobStorageProvider) and bool(
+        os.getenv("BLOB_READ_WRITE_TOKEN")
+    )
+    if not can_direct_blob:
+        return DirectUploadInitResponse(mode="proxy")
+
+    media_id = uuid.uuid4()
+    storage_key = f"{user.id}/media/{media_id}.{ext}"
+    pathname = f"originals/{storage_key}"
+    grant_token = create_blob_upload_grant(
+        user_id=user.id,
+        media_id=media_id,
+        pathname=pathname,
+        mime_type=resolved_mime,
+        max_size_bytes=max_allowed,
+    )
+    return DirectUploadInitResponse(
+        mode="vercel_blob",
+        media_id=media_id,
+        storage_key=storage_key,
+        pathname=pathname,
+        mime_type=resolved_mime,
+        upload_grant_token=grant_token,
+    )
+
+
+@router.post("/direct/complete", response_model=MediaItemResponse, status_code=status.HTTP_201_CREATED)
+async def complete_direct_upload(
+    request: Request,
+    media_id: uuid.UUID = Form(...),
+    storage_key: str = Form(...),
+    original_filename: str = Form(...),
+    mime_type: str | None = Form(default=None),
+    album_id: uuid.UUID | None = Form(default=None),
+    taken_at: str | None = Form(default=None),
+    width: int | None = Form(default=None),
+    height: int | None = Form(default=None),
+    poster: UploadFile | None = File(default=None),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MediaItemResponse:
+    settings = get_settings()
+    expected_prefix = f"{user.id}/media/{media_id}."
+    cleaned_key = storage_key.replace("\\", "/").lstrip("/")
+    if ".." in cleaned_key.split("/") or not cleaned_key.startswith(expected_prefix):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid storage key for this user.",
+        )
+
+    existing = db.query(MediaItem).filter(MediaItem.id == media_id).first()
+    if existing is not None:
+        if existing.user_id != user.id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden.")
+        album_map = get_album_ids_map(db, [existing.id])
+        return serialize_media(existing, album_ids=album_map.get(existing.id, []))
+
+    target_album: Album | None = None
+    if album_id is not None:
+        target_album = (
+            db.query(Album)
+            .filter(Album.id == album_id, Album.user_id == user.id, Album.deleted_at.is_(None))
+            .first()
+        )
+        if target_album is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target album not found.")
+
+    ext, media_type, resolved_mime = resolve_upload_extension_and_type(original_filename, mime_type)
+    if cleaned_key != f"{user.id}/media/{media_id}.{ext}":
+        # Trust the stored key extension if MIME resolved differently.
+        key_ext = Path(cleaned_key).suffix.lower()
+        ext, media_type, resolved_mime = resolve_upload_extension_and_type(f"file{key_ext}", mime_type)
+
+    storage = get_storage_provider()
+    orig_size = storage.head_object("originals", cleaned_key)
+    if orig_size is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Uploaded file not found in cloud storage.",
+        )
+
+    max_allowed = (
+        settings.MAX_VIDEO_SIZE_BYTES if media_type == "video" else settings.MAX_PHOTO_SIZE_BYTES
+    )
+    if orig_size <= 0 or orig_size > max_allowed:
+        storage.delete_object("originals", cleaned_key)
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"{media_type.capitalize()} exceeds maximum size of {max_allowed // (1024 * 1024)} MB.",
+        )
+    if int(user.storage_used_bytes) + orig_size > int(user.storage_quota_bytes):
+        storage.delete_object("originals", cleaned_key)
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Storage quota exceeded. Delete unused items or free space before uploading.",
+        )
+
+    poster_bytes = await poster.read() if poster is not None else None
+    thumb_bytes: bytes | None = None
+    preview_bytes: bytes | None = None
+    exif_taken_at: datetime | None = None
+    final_width = width
+    final_height = height
+
+    if media_type == "photo" and orig_size <= 20 * 1024 * 1024:
+        try:
+            raw_bytes, _ = storage.get_object("originals", cleaned_key)
+            prepared = inspect_and_prepare_media(
+                filename=f"photo.{ext}",
+                raw_bytes=raw_bytes,
+                poster_bytes=poster_bytes,
+            )
+            thumb_bytes = prepared["thumb_bytes"]
+            preview_bytes = prepared["preview_bytes"]
+            exif_taken_at = prepared["exif_taken_at"]
+            final_width = prepared["width"] or final_width
+            final_height = prepared["height"] or final_height
+        except HTTPException:
+            # If HEIC/format cannot be decoded server-side, fall back to optional client poster.
+            thumb_bytes = build_poster_thumbnail(poster_bytes)
+        except Exception:
+            thumb_bytes = build_poster_thumbnail(poster_bytes)
+    else:
+        thumb_bytes = build_poster_thumbnail(poster_bytes)
+
+    thumb_total_size = (len(thumb_bytes) if thumb_bytes else 0) + (
+        len(preview_bytes) if preview_bytes else 0
+    )
+    total_delta = orig_size + thumb_total_size
+
+    thumb_key: str | None = None
+    preview_key: str | None = None
+    try:
+        if thumb_bytes:
+            thumb_key = f"{user.id}/media/{media_id}_thumb.webp"
+            storage.put_object("thumbnails", thumb_key, thumb_bytes, "image/webp")
+        if preview_bytes:
+            preview_key = f"{user.id}/media/{media_id}_preview.webp"
+            storage.put_object("thumbnails", preview_key, preview_bytes, "image/webp")
+    except Exception:
+        if thumb_key:
+            storage.delete_object("thumbnails", thumb_key)
+        if preview_key:
+            storage.delete_object("thumbnails", preview_key)
+        thumb_key = None
+        preview_key = None
+        thumb_total_size = 0
+        total_delta = orig_size
+
+    parsed_taken_at = _parse_iso_datetime(taken_at) or exif_taken_at or utcnow()
+    safe_name = Path(original_filename or f"upload.{ext}").name[:255]
+
+    item = MediaItem(
+        id=media_id,
+        user_id=user.id,
+        media_type=media_type,
+        original_filename=safe_name,
+        mime_type=resolved_mime,
+        file_size_bytes=orig_size,
+        thumbnail_size_bytes=thumb_total_size,
+        storage_key=cleaned_key,
+        thumbnail_key=thumb_key,
+        preview_key=preview_key,
+        width=final_width,
+        height=final_height,
+        tags=[],
+        taken_at=parsed_taken_at,
+        is_favorite=False,
     )
     db.add(item)
     user.storage_used_bytes = int(user.storage_used_bytes) + total_delta
@@ -546,12 +789,6 @@ def serve_media_file(
         key = item.storage_key
 
     storage = get_storage_provider()
-    try:
-        data, content_type = storage.get_object(bucket_kind, key)  # type: ignore[arg-type]
-    except FileNotFoundError:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stored file not found.")
-
-    total_len = len(data)
     headers: dict[str, str] = {
         "Accept-Ranges": "bytes",
         "Cache-Control": "private, max-age=300",
@@ -560,15 +797,26 @@ def serve_media_file(
         safe_dl = item.original_filename.replace('"', "")
         headers["Content-Disposition"] = f'attachment; filename="{safe_dl}"'
 
-    # Handle HTTP Range requests cleanly for smooth video seeking & playback.
+    # Handle HTTP Range requests cleanly for smooth mobile video seeking & playback.
     range_header = request.headers.get("range")
     if range_header and variant in ("original", "preview") and range_header.startswith("bytes="):
         spec = range_header[len("bytes=") :].split(",")[0].strip()
         if "-" in spec:
+            try:
+                data, content_type = storage.get_object(bucket_kind, key)  # type: ignore[arg-type]
+            except FileNotFoundError:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stored file not found.")
+            total_len = len(data)
             start_str, end_str = spec.split("-", 1)
             try:
                 start = int(start_str) if start_str else 0
-                end = int(end_str) if end_str else total_len - 1
+                if end_str:
+                    end = int(end_str)
+                elif total_len > 2 * 1024 * 1024:
+                    # Cap open-ended video ranges to 2 MiB to stay under Vercel's 4.5 MB body limit.
+                    end = min(start + 2 * 1024 * 1024 - 1, total_len - 1)
+                else:
+                    end = total_len - 1
             except ValueError:
                 raise HTTPException(status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE)
             if start >= total_len or start < 0 or end < start:
@@ -580,12 +828,18 @@ def serve_media_file(
             chunk = data[start : end + 1]
             headers["Content-Range"] = f"bytes {start}-{end}/{total_len}"
             headers["Content-Length"] = str(len(chunk))
-            return Response(
-                content=chunk,
+            return StreamingResponse(
+                io.BytesIO(chunk),
                 status_code=status.HTTP_206_PARTIAL_CONTENT,
                 media_type=content_type,
                 headers=headers,
             )
 
-    headers["Content-Length"] = str(total_len)
-    return Response(content=data, media_type=content_type, headers=headers)
+    try:
+        chunks, content_type, total_len = storage.iter_object(bucket_kind, key)  # type: ignore[arg-type]
+    except FileNotFoundError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stored file not found.")
+
+    if total_len is not None:
+        headers["Content-Length"] = str(total_len)
+    return StreamingResponse(chunks, media_type=content_type, headers=headers)

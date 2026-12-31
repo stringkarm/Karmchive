@@ -180,3 +180,99 @@ def test_media_update_filter_sort_and_bulk_zip_download(client: TestClient) -> N
 
     client.post("/api/v1/media/bulk/trash", json={"media_ids": [m1["id"]]}, headers=headers)
     assert client.get("/api/v1/media", headers=headers).json()["total"] == 1
+
+
+def test_direct_upload_init_complete_and_ownership(client: TestClient) -> None:
+    import uuid
+    from app.core.storage import get_storage_provider
+
+    user1 = register_user(client, email="direct1@example.com")
+    user2 = register_user(client, email="direct2@example.com")
+    h1 = auth_headers(user1["access_token"])
+    h2 = auth_headers(user2["access_token"])
+
+    # Local storage returns proxy mode.
+    init_ok = client.post(
+        "/api/v1/media/direct/init",
+        json={"filename": "phone.jpg", "mime_type": "image/jpeg", "file_size_bytes": 1024},
+        headers=h1,
+    )
+    assert init_ok.status_code == 200
+    assert init_ok.json()["mode"] == "proxy"
+
+    # Unsupported file rejected.
+    init_bad = client.post(
+        "/api/v1/media/direct/init",
+        json={"filename": "bad.exe", "mime_type": "application/octet-stream", "file_size_bytes": 100},
+        headers=h1,
+    )
+    assert init_bad.status_code == 415
+
+    # Oversized photo rejected.
+    init_big = client.post(
+        "/api/v1/media/direct/init",
+        json={"filename": "huge.png", "mime_type": "image/png", "file_size_bytes": 60 * 1024 * 1024},
+        headers=h1,
+    )
+    assert init_big.status_code == 413
+
+    # Pre-seed a photo in storage under user1 and complete direct upload.
+    me1 = client.get("/api/v1/users/me", headers=h1).json()
+    uid1 = me1["id"]
+    media_id = str(uuid.uuid4())
+    key = f"{uid1}/media/{media_id}.png"
+    png_bytes = _make_png(400, 300, (90, 90, 90))
+    get_storage_provider().put_object("originals", key, png_bytes, "image/png")
+
+    # Another user cannot claim user1's storage key.
+    stolen = client.post(
+        "/api/v1/media/direct/complete",
+        data={
+            "media_id": media_id,
+            "storage_key": key,
+            "original_filename": "stolen.png",
+            "mime_type": "image/png",
+        },
+        headers=h2,
+    )
+    assert stolen.status_code == 403
+
+    # Owner completes photo upload cleanly.
+    done_photo = client.post(
+        "/api/v1/media/direct/complete",
+        data={
+            "media_id": media_id,
+            "storage_key": key,
+            "original_filename": "gallery_photo.png",
+            "mime_type": "image/png",
+        },
+        headers=h1,
+    )
+    assert done_photo.status_code == 201, done_photo.text
+    p_item = done_photo.json()
+    assert p_item["media_type"] == "photo"
+    assert p_item["width"] == 400
+    assert p_item["height"] == 300
+    assert p_item["thumbnail_url"]
+    assert client.get(p_item["original_url"]).content == png_bytes
+
+    # Owner completes video upload cleanly with poster.
+    vid_id = str(uuid.uuid4())
+    vid_key = f"{uid1}/media/{vid_id}.mp4"
+    mp4_bytes = _make_fake_mp4(b"V" * 128)
+    get_storage_provider().put_object("originals", vid_key, mp4_bytes, "video/mp4")
+    done_vid = client.post(
+        "/api/v1/media/direct/complete",
+        data={
+            "media_id": vid_id,
+            "storage_key": vid_key,
+            "original_filename": "clip.mp4",
+            "mime_type": "video/mp4",
+        },
+        files={"poster": ("poster.png", _make_png(160, 90), "image/png")},
+        headers=h1,
+    )
+    assert done_vid.status_code == 201, done_vid.text
+    v_item = done_vid.json()
+    assert v_item["media_type"] == "video"
+    assert v_item["thumbnail_url"] is not None

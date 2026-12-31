@@ -3,9 +3,11 @@ import json
 import mimetypes
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 
+import jwt
 from fastapi import HTTPException, status
 from PIL import Image, ImageOps, UnidentifiedImageError
 from sqlalchemy.orm import Session
@@ -19,17 +21,91 @@ from app.schemas.archive import AlbumResponse, MediaItemResponse
 PHOTO_EXTENSIONS: dict[str, str] = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
+    ".jfif": "image/jpeg",
     ".png": "image/png",
     ".webp": "image/webp",
     ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".gif": "image/gif",
 }
 
 VIDEO_EXTENSIONS: dict[str, str] = {
     ".mp4": "video/mp4",
     ".mov": "video/quicktime",
+    ".m4v": "video/x-m4v",
+    ".webm": "video/webm",
+    ".3gp": "video/3gpp",
+}
+
+MIME_TO_EXTENSION: dict[str, str] = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+    "image/gif": ".gif",
+    "video/mp4": ".mp4",
+    "video/quicktime": ".mov",
+    "video/x-m4v": ".m4v",
+    "video/webm": ".webm",
+    "video/3gpp": ".3gp",
 }
 
 HEIC_BRANDS = {b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"}
+
+
+def resolve_upload_extension_and_type(
+    filename: str,
+    mime_type: str | None = None,
+) -> tuple[str, Literal["photo", "video"], str]:
+    """Resolve (ext_without_dot, media_type, resolved_mime) from filename or mobile MIME type."""
+    safe_name = Path(filename or "upload").name
+    ext = Path(safe_name).suffix.lower()
+    norm_mime = (mime_type or "").split(";", 1)[0].strip().lower()
+
+    if ext not in PHOTO_EXTENSIONS and ext not in VIDEO_EXTENSIONS:
+        mapped_ext = MIME_TO_EXTENSION.get(norm_mime)
+        if mapped_ext:
+            ext = mapped_ext
+
+    if ext in PHOTO_EXTENSIONS:
+        return ext.lstrip("."), "photo", PHOTO_EXTENSIONS[ext]
+    if ext in VIDEO_EXTENSIONS:
+        return ext.lstrip("."), "video", VIDEO_EXTENSIONS[ext]
+
+    guessed, _ = mimetypes.guess_type(safe_name)
+    raise HTTPException(
+        status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+        detail=(
+            f"Unsupported file type ({ext or norm_mime or guessed or 'unknown'}). "
+            "Supported formats: JPG, JPEG, PNG, WEBP, HEIC, HEIF, GIF, MP4, MOV, M4V, WEBM, 3GP."
+        ),
+    )
+
+
+def create_blob_upload_grant(
+    *,
+    user_id: uuid.UUID,
+    media_id: uuid.UUID,
+    pathname: str,
+    mime_type: str,
+    max_size_bytes: int,
+) -> str:
+    """Create a short-lived HS256 grant JWT authorizing the uploader service to sign one Blob token."""
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": str(user_id),
+        "mid": str(media_id),
+        "pathname": pathname,
+        "mime_type": mime_type,
+        "max_size_bytes": int(max_size_bytes),
+        "type": "blob_upload_grant",
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=10)).timestamp()),
+    }
+    return jwt.encode(payload, settings.SECRET_KEY, algorithm="HS256")
 
 
 def normalize_tags(raw_tags: list[str] | str | None) -> list[str]:
@@ -126,8 +202,8 @@ def inspect_and_prepare_media(
         thumb_bytes: bytes | None = None
         preview_bytes: bytes | None = None
 
-        if ext == ".heic":
-            # Validate ISO BMFF HEIC signature if Pillow cannot natively decode HEIC.
+        if ext in (".heic", ".heif"):
+            # Validate ISO BMFF HEIC/HEIF signature if Pillow cannot natively decode it.
             is_heic_box = len(raw_bytes) >= 12 and raw_bytes[4:8] == b"ftyp" and raw_bytes[8:12] in HEIC_BRANDS
             try:
                 with Image.open(io.BytesIO(raw_bytes)) as img:
@@ -140,16 +216,16 @@ def inspect_and_prepare_media(
                 if not is_heic_box:
                     raise HTTPException(
                         status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-                        detail="Invalid HEIC image file.",
+                        detail="Invalid HEIC/HEIF image file.",
                     )
         else:
             try:
                 with Image.open(io.BytesIO(raw_bytes)) as img:
                     detected = (img.format or "").upper()
-                    if detected not in {"JPEG", "PNG", "WEBP"}:
+                    if detected not in {"JPEG", "PNG", "WEBP", "GIF"}:
                         raise HTTPException(
                             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-                            detail="Unsupported image format. Please upload JPG, JPEG, PNG, WEBP, or HEIC.",
+                            detail="Unsupported image format. Please upload JPG, JPEG, PNG, WEBP, GIF, HEIC, or HEIF.",
                         )
                     exif_taken_at = _extract_exif_taken_at(img)
                     oriented = ImageOps.exif_transpose(img)
@@ -180,11 +256,13 @@ def inspect_and_prepare_media(
                 status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                 detail=f"Video exceeds maximum size of {settings.MAX_VIDEO_SIZE_BYTES // (1024 * 1024)} MB.",
             )
-        # Validate MP4/MOV ISO BMFF container magic bytes.
-        if len(raw_bytes) < 12 or raw_bytes[4:8] != b"ftyp":
+        # Validate MP4/MOV/M4V/3GP ISO BMFF or WEBM EBML container magic bytes.
+        is_isobmff = len(raw_bytes) >= 12 and raw_bytes[4:8] == b"ftyp"
+        is_webm = ext == ".webm" and len(raw_bytes) >= 4 and raw_bytes[:4] == b"\x1a\x45\xdf\xa3"
+        if not (is_isobmff or is_webm):
             raise HTTPException(
                 status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-                detail="File is not a valid MP4 or MOV video container.",
+                detail="File is not a valid MP4, MOV, M4V, 3GP, or WEBM video container.",
             )
         thumb_bytes = None
         if poster_bytes:
@@ -214,6 +292,17 @@ def inspect_and_prepare_media(
             "Supported formats: JPG, JPEG, PNG, WEBP, HEIC, MP4, MOV."
         ),
     )
+
+
+def build_poster_thumbnail(poster_bytes: bytes | None) -> bytes | None:
+    """Convert an optional client-captured poster/preview image into a 480px WebP thumbnail."""
+    if not poster_bytes:
+        return None
+    try:
+        with Image.open(io.BytesIO(poster_bytes)) as poster_img:
+            return _build_webp_variant(ImageOps.exif_transpose(poster_img), 480, 82)
+    except (UnidentifiedImageError, OSError):
+        return None
 
 
 def build_signed_media_url(media_id: uuid.UUID, user_id: uuid.UUID, variant: str) -> str:

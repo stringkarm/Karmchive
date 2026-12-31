@@ -1,6 +1,7 @@
 import mimetypes
 import os
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal
 
@@ -31,6 +32,26 @@ class StorageProvider(ABC):
     @abstractmethod
     def exists(self, bucket_kind: BucketKind, key: str) -> bool:
         """Return True if bucket_kind/key exists."""
+
+    @abstractmethod
+    def head_object(self, bucket_kind: BucketKind, key: str) -> int | None:
+        """Return stored object size in bytes, or None if missing."""
+
+    def iter_object(
+        self,
+        bucket_kind: BucketKind,
+        key: str,
+        chunk_size: int = 65536,
+    ) -> tuple[Iterator[bytes], str, int | None]:
+        """Return (chunk_iterator, content_type, content_length) for streaming responses."""
+        data, content_type = self.get_object(bucket_kind, key)
+        total = len(data)
+
+        def _gen() -> Iterator[bytes]:
+            for offset in range(0, total, chunk_size):
+                yield data[offset : offset + chunk_size]
+
+        return _gen(), content_type, total
 
 
 def _validate_key(key: str) -> str:
@@ -85,6 +106,12 @@ class LocalStorageProvider(StorageProvider):
 
     def exists(self, bucket_kind: BucketKind, key: str) -> bool:
         return self._resolve_path(bucket_kind, key).exists()
+
+    def head_object(self, bucket_kind: BucketKind, key: str) -> int | None:
+        target = self._resolve_path(bucket_kind, key)
+        if not target.exists():
+            return None
+        return target.stat().st_size
 
 
 class S3StorageProvider(StorageProvider):
@@ -151,6 +178,16 @@ class S3StorageProvider(StorageProvider):
         except ClientError:
             return False
 
+    def head_object(self, bucket_kind: BucketKind, key: str) -> int | None:
+        from botocore.exceptions import ClientError
+
+        safe_key = _validate_key(key)
+        try:
+            resp = self.client.head_object(Bucket=self._bucket(bucket_kind), Key=safe_key)
+            return int(resp["ContentLength"])
+        except ClientError:
+            return None
+
 
 class VercelBlobStorageProvider(StorageProvider):
     """Private Vercel Blob object storage provider with originals/ and thumbnails/ prefixes."""
@@ -207,6 +244,40 @@ class VercelBlobStorageProvider(StorageProvider):
             return True
         except self._not_found_error:
             return False
+
+    def head_object(self, bucket_kind: BucketKind, key: str) -> int | None:
+        pathname = self._pathname(bucket_kind, key)
+        try:
+            info = self._blob_sync.head_blob(pathname)
+            return int(info.size)
+        except self._not_found_error:
+            return None
+
+    def iter_object(
+        self,
+        bucket_kind: BucketKind,
+        key: str,
+        chunk_size: int = 65536,
+    ) -> tuple[Iterator[bytes], str, int | None]:
+        pathname = self._pathname(bucket_kind, key)
+        try:
+            head = self._blob_sync.head_blob(pathname)
+        except self._not_found_error as exc:
+            raise FileNotFoundError(f"Storage object not found: {pathname}") from exc
+
+        content_type = head.content_type
+        if not content_type:
+            guessed, _ = mimetypes.guess_type(pathname)
+            content_type = guessed or "application/octet-stream"
+        total = int(head.size)
+
+        def _gen() -> Iterator[bytes]:
+            with self._blob_sync.stream_blob(pathname, access="private") as download:
+                for chunk in download:
+                    if chunk:
+                        yield chunk
+
+        return _gen(), content_type, total
 
 
 _storage_instance: StorageProvider | None = None

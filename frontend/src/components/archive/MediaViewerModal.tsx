@@ -229,6 +229,7 @@ export function MediaViewerModal({
               src={item.original_url}
               controls
               playsInline
+              preload="metadata"
               poster={item.thumbnail_url || undefined}
               className="max-h-full max-w-full rounded-lg shadow-2xl bg-black"
             />
