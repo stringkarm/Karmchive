@@ -1,0 +1,179 @@
+import mimetypes
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Literal
+
+from app.core.config import get_settings
+
+BucketKind = Literal["originals", "thumbnails"]
+
+
+class StorageError(RuntimeError):
+    """Raised when an object storage operation fails."""
+
+
+class StorageProvider(ABC):
+    """Abstract storage backend with separate buckets for originals and thumbnails."""
+
+    @abstractmethod
+    def put_object(self, bucket_kind: BucketKind, key: str, data: bytes, content_type: str) -> None:
+        """Persist bytes under bucket_kind/key."""
+
+    @abstractmethod
+    def get_object(self, bucket_kind: BucketKind, key: str) -> tuple[bytes, str]:
+        """Return (bytes, content_type) for bucket_kind/key."""
+
+    @abstractmethod
+    def delete_object(self, bucket_kind: BucketKind, key: str) -> None:
+        """Delete bucket_kind/key if present."""
+
+    @abstractmethod
+    def exists(self, bucket_kind: BucketKind, key: str) -> bool:
+        """Return True if bucket_kind/key exists."""
+
+
+def _validate_key(key: str) -> str:
+    cleaned = key.replace("\\", "/").lstrip("/")
+    if not cleaned or ".." in cleaned.split("/"):
+        raise StorageError("Invalid storage object key.")
+    return cleaned
+
+
+class LocalStorageProvider(StorageProvider):
+    """Filesystem storage provider separating originals/ and thumbnails/ directories."""
+
+    def __init__(self, base_path: Path) -> None:
+        self.base_path = base_path.resolve()
+        (self.base_path / "originals").mkdir(parents=True, exist_ok=True)
+        (self.base_path / "thumbnails").mkdir(parents=True, exist_ok=True)
+
+    def _resolve_path(self, bucket_kind: BucketKind, key: str) -> Path:
+        safe_key = _validate_key(key)
+        bucket_dir = (self.base_path / bucket_kind).resolve()
+        target = (bucket_dir / safe_key).resolve()
+        if not str(target).startswith(str(bucket_dir)):
+            raise StorageError("Resolved path escapes storage bucket root.")
+        return target
+
+    def put_object(self, bucket_kind: BucketKind, key: str, data: bytes, content_type: str) -> None:
+        target = self._resolve_path(bucket_kind, key)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        meta_path = target.with_suffix(target.suffix + ".ctype")
+        meta_path.write_text(content_type, encoding="utf-8")
+
+    def get_object(self, bucket_kind: BucketKind, key: str) -> tuple[bytes, str]:
+        target = self._resolve_path(bucket_kind, key)
+        if not target.exists():
+            raise FileNotFoundError(f"Storage object not found: {bucket_kind}/{key}")
+        meta_path = target.with_suffix(target.suffix + ".ctype")
+        if meta_path.exists():
+            content_type = meta_path.read_text(encoding="utf-8").strip()
+        else:
+            guessed, _ = mimetypes.guess_type(target.name)
+            content_type = guessed or "application/octet-stream"
+        return target.read_bytes(), content_type
+
+    def delete_object(self, bucket_kind: BucketKind, key: str) -> None:
+        target = self._resolve_path(bucket_kind, key)
+        if target.exists():
+            target.unlink()
+        meta_path = target.with_suffix(target.suffix + ".ctype")
+        if meta_path.exists():
+            meta_path.unlink()
+
+    def exists(self, bucket_kind: BucketKind, key: str) -> bool:
+        return self._resolve_path(bucket_kind, key).exists()
+
+
+class S3StorageProvider(StorageProvider):
+    """S3-compatible object storage provider (AWS S3, MinIO, Cloudflare R2, Backblaze B2)."""
+
+    def __init__(
+        self,
+        endpoint_url: str | None,
+        access_key: str | None,
+        secret_key: str | None,
+        region: str,
+        bucket_originals: str,
+        bucket_thumbnails: str,
+    ) -> None:
+        try:
+            import boto3
+            from botocore.config import Config
+        except ImportError as exc:
+            raise StorageError("boto3 is required for S3 storage provider.") from exc
+
+        self.buckets: dict[BucketKind, str] = {
+            "originals": bucket_originals,
+            "thumbnails": bucket_thumbnails,
+        }
+        self.client = boto3.client(
+            "s3",
+            endpoint_url=endpoint_url or None,
+            aws_access_key_id=access_key,
+            aws_secret_access_key=secret_key,
+            region_name=region,
+            config=Config(signature_version="s3v4"),
+        )
+
+    def _bucket(self, bucket_kind: BucketKind) -> str:
+        return self.buckets[bucket_kind]
+
+    def put_object(self, bucket_kind: BucketKind, key: str, data: bytes, content_type: str) -> None:
+        safe_key = _validate_key(key)
+        self.client.put_object(
+            Bucket=self._bucket(bucket_kind),
+            Key=safe_key,
+            Body=data,
+            ContentType=content_type,
+        )
+
+    def get_object(self, bucket_kind: BucketKind, key: str) -> tuple[bytes, str]:
+        safe_key = _validate_key(key)
+        response = self.client.get_object(Bucket=self._bucket(bucket_kind), Key=safe_key)
+        data = response["Body"].read()
+        content_type = response.get("ContentType") or "application/octet-stream"
+        return data, content_type
+
+    def delete_object(self, bucket_kind: BucketKind, key: str) -> None:
+        safe_key = _validate_key(key)
+        self.client.delete_object(Bucket=self._bucket(bucket_kind), Key=safe_key)
+
+    def exists(self, bucket_kind: BucketKind, key: str) -> bool:
+        from botocore.exceptions import ClientError
+
+        safe_key = _validate_key(key)
+        try:
+            self.client.head_object(Bucket=self._bucket(bucket_kind), Key=safe_key)
+            return True
+        except ClientError:
+            return False
+
+
+_storage_instance: StorageProvider | None = None
+
+
+def get_storage_provider() -> StorageProvider:
+    """Return the configured StorageProvider singleton."""
+    global _storage_instance
+    if _storage_instance is None:
+        settings = get_settings()
+        if settings.STORAGE_PROVIDER == "s3":
+            _storage_instance = S3StorageProvider(
+                endpoint_url=settings.S3_ENDPOINT_URL,
+                access_key=settings.S3_ACCESS_KEY,
+                secret_key=settings.S3_SECRET_KEY,
+                region=settings.S3_REGION,
+                bucket_originals=settings.S3_BUCKET_ORIGINALS,
+                bucket_thumbnails=settings.S3_BUCKET_THUMBNAILS,
+            )
+        else:
+            _storage_instance = LocalStorageProvider(settings.local_storage_dir)
+    return _storage_instance
+
+
+def set_storage_provider(provider: StorageProvider | None) -> None:
+    """Override the storage provider (primarily for tests)."""
+    global _storage_instance
+    _storage_instance = provider

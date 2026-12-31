@@ -1,0 +1,24 @@
+{
+  "name": "KARMCHIVE — Personal Digital Memory Archive",
+  "short_name": "KARMCHIVE",
+  "description": "Your life, your stories, your memories — kept forever.",
+  "start_url": "/dashboard",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#FAFAFA",
+  "theme_color": "#111111",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    { "name": "Photos & Videos", "url": "/media" },
+    { "name": "Journal", "url": "/journal" },
+    { "name": "Calendar", "url": "/calendar" },
+    { "name": "KARMCHIVE Recap", "url": "/recap" }
+  ]
+}

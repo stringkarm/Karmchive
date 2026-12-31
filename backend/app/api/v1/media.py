@@ -1,0 +1,591 @@
+import io
+import uuid
+import zipfile
+from datetime import datetime
+from typing import Literal
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
+from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials
+from sqlalchemy.orm import Session
+
+from app.api.deps import bearer_scheme, get_client_ip, get_current_user
+from app.core.database import get_db
+from app.core.security import decode_token, ensure_utc, utcnow, verify_media_signature
+from app.core.storage import get_storage_provider
+from app.models.archive import Album, AlbumMedia, MediaItem
+from app.models.user import User, UserSession
+from app.schemas.archive import (
+    BulkFavoriteRequest,
+    BulkMediaIdsRequest,
+    MediaItemResponse,
+    MediaListResponse,
+    UpdateMediaRequest,
+)
+from app.schemas.auth import MessageResponse
+from app.services.media_service import (
+    get_album_ids_map,
+    inspect_and_prepare_media,
+    normalize_tags,
+    serialize_media,
+)
+from app.services.user_service import log_activity
+
+router = APIRouter(prefix="/media", tags=["Media Archive"])
+
+
+def _parse_iso_datetime(value: str | None) -> datetime | None:
+    if not value or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        return ensure_utc(dt)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Invalid date/time value: {value}",
+        )
+
+
+@router.post("/upload", response_model=MediaItemResponse, status_code=status.HTTP_201_CREATED)
+async def upload_media(
+    request: Request,
+    file: UploadFile = File(...),
+    poster: UploadFile | None = File(default=None),
+    album_id: uuid.UUID | None = Form(default=None),
+    caption: str | None = Form(default=None),
+    description: str | None = Form(default=None),
+    tags: str | None = Form(default=None),
+    taken_at: str | None = Form(default=None),
+    location_label: str | None = Form(default=None),
+    is_favorite: bool = Form(default=False),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MediaItemResponse:
+    target_album: Album | None = None
+    if album_id is not None:
+        target_album = (
+            db.query(Album)
+            .filter(Album.id == album_id, Album.user_id == user.id, Album.deleted_at.is_(None))
+            .first()
+        )
+        if target_album is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target album not found.")
+
+    raw_bytes = await file.read()
+    poster_bytes = await poster.read() if poster is not None else None
+
+    prepared = inspect_and_prepare_media(
+        filename=file.filename or "upload",
+        raw_bytes=raw_bytes,
+        poster_bytes=poster_bytes,
+    )
+
+    thumb_bytes: bytes | None = prepared["thumb_bytes"]
+    preview_bytes: bytes | None = prepared["preview_bytes"]
+    orig_size = len(raw_bytes)
+    thumb_total_size = (len(thumb_bytes) if thumb_bytes else 0) + (len(preview_bytes) if preview_bytes else 0)
+    total_delta = orig_size + thumb_total_size
+
+    if int(user.storage_used_bytes) + total_delta > int(user.storage_quota_bytes):
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Storage quota exceeded. Delete unused items or free space before uploading.",
+        )
+
+    parsed_taken_at = _parse_iso_datetime(taken_at) or prepared["exif_taken_at"] or utcnow()
+    media_id = uuid.uuid4()
+    storage = get_storage_provider()
+
+    storage_key = f"{user.id}/media/{media_id}.{prepared['ext']}"
+    thumb_key: str | None = None
+    preview_key: str | None = None
+
+    # Save exact untouched original bytes.
+    storage.put_object("originals", storage_key, raw_bytes, prepared["mime_type"])
+    try:
+        if thumb_bytes:
+            thumb_key = f"{user.id}/media/{media_id}_thumb.webp"
+            storage.put_object("thumbnails", thumb_key, thumb_bytes, "image/webp")
+        if preview_bytes:
+            preview_key = f"{user.id}/media/{media_id}_preview.webp"
+            storage.put_object("thumbnails", preview_key, preview_bytes, "image/webp")
+    except Exception:
+        storage.delete_object("originals", storage_key)
+        if thumb_key:
+            storage.delete_object("thumbnails", thumb_key)
+        if preview_key:
+            storage.delete_object("thumbnails", preview_key)
+        raise
+
+    item = MediaItem(
+        id=media_id,
+        user_id=user.id,
+        media_type=prepared["media_type"],
+        original_filename=prepared["original_filename"],
+        mime_type=prepared["mime_type"],
+        file_size_bytes=orig_size,
+        thumbnail_size_bytes=thumb_total_size,
+        storage_key=storage_key,
+        thumbnail_key=thumb_key,
+        preview_key=preview_key,
+        width=prepared["width"],
+        height=prepared["height"],
+        caption=(caption.strip()[:300] if caption and caption.strip() else None),
+        description=(description.strip()[:4000] if description and description.strip() else None),
+        tags=normalize_tags(tags),
+        taken_at=parsed_taken_at,
+        location_label=(location_label.strip()[:200] if location_label and location_label.strip() else None),
+        is_favorite=bool(is_favorite),
+    )
+    db.add(item)
+    user.storage_used_bytes = int(user.storage_used_bytes) + total_delta
+
+    album_ids: list[uuid.UUID] = []
+    if target_album is not None:
+        db.flush()
+        max_pos = (
+            db.query(AlbumMedia.position)
+            .filter(AlbumMedia.album_id == target_album.id)
+            .order_by(AlbumMedia.position.desc())
+            .first()
+        )
+        next_pos = (max_pos[0] + 1) if max_pos else 0
+        db.add(AlbumMedia(album_id=target_album.id, media_id=item.id, position=next_pos))
+        album_ids.append(target_album.id)
+
+    log_activity(
+        db,
+        user_id=user.id,
+        action="media.uploaded",
+        entity_type=item.media_type,
+        entity_id=str(item.id),
+        summary=f"Uploaded {item.media_type} {item.original_filename}",
+        ip_address=get_client_ip(request),
+    )
+    db.commit()
+    db.refresh(item)
+    return serialize_media(item, album_ids=album_ids)
+
+
+@router.get("", response_model=MediaListResponse)
+def list_media(
+    media_type: Literal["all", "photo", "video"] = Query(default="all"),
+    favorite: bool | None = Query(default=None),
+    tag: str | None = Query(default=None),
+    album_id: uuid.UUID | None = Query(default=None),
+    q: str | None = Query(default=None),
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+    sort: Literal[
+        "taken_desc",
+        "taken_asc",
+        "uploaded_desc",
+        "uploaded_asc",
+        "name_asc",
+        "size_desc",
+    ] = Query(default="taken_desc"),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MediaListResponse:
+    query = db.query(MediaItem).filter(
+        MediaItem.user_id == user.id,
+        MediaItem.deleted_at.is_(None),
+    )
+    if media_type != "all":
+        query = query.filter(MediaItem.media_type == media_type)
+    if favorite is not None:
+        query = query.filter(MediaItem.is_favorite.is_(favorite))
+    if album_id is not None:
+        query = query.join(AlbumMedia, AlbumMedia.media_id == MediaItem.id).filter(
+            AlbumMedia.album_id == album_id
+        )
+
+    dt_from = _parse_iso_datetime(date_from)
+    dt_to = _parse_iso_datetime(date_to)
+    if dt_from is not None:
+        query = query.filter(MediaItem.taken_at >= dt_from)
+    if dt_to is not None:
+        query = query.filter(MediaItem.taken_at <= dt_to)
+
+    all_rows = query.all()
+
+    # Gather available tags from all non-deleted user media for filter chips.
+    tag_source = (
+        db.query(MediaItem.tags)
+        .filter(MediaItem.user_id == user.id, MediaItem.deleted_at.is_(None))
+        .all()
+    )
+    tag_map: dict[str, str] = {}
+    for (row_tags,) in tag_source:
+        for t in row_tags or []:
+            tag_map.setdefault(t.lower(), t)
+    available_tags = sorted(tag_map.values(), key=lambda x: x.lower())
+
+    # Portable case-insensitive tag & keyword matching across PostgreSQL & SQLite.
+    filtered = all_rows
+    if tag and tag.strip():
+        needle = tag.strip().lower()
+        filtered = [m for m in filtered if any(t.lower() == needle for t in (m.tags or []))]
+    if q and q.strip():
+        term = q.strip().lower()
+        filtered = [
+            m
+            for m in filtered
+            if term in (m.original_filename or "").lower()
+            or term in (m.caption or "").lower()
+            or term in (m.description or "").lower()
+            or term in (m.location_label or "").lower()
+            or any(term in t.lower() for t in (m.tags or []))
+        ]
+
+    # Sort deterministically.
+    def _taken_key(m: MediaItem) -> float:
+        ref = m.taken_at or m.created_at
+        return ensure_utc(ref).timestamp()
+
+    if sort == "taken_desc":
+        filtered.sort(key=_taken_key, reverse=True)
+    elif sort == "taken_asc":
+        filtered.sort(key=_taken_key)
+    elif sort == "uploaded_desc":
+        filtered.sort(key=lambda m: ensure_utc(m.created_at).timestamp(), reverse=True)
+    elif sort == "uploaded_asc":
+        filtered.sort(key=lambda m: ensure_utc(m.created_at).timestamp())
+    elif sort == "name_asc":
+        filtered.sort(key=lambda m: (m.caption or m.original_filename).lower())
+    elif sort == "size_desc":
+        filtered.sort(key=lambda m: int(m.file_size_bytes), reverse=True)
+
+    total = len(filtered)
+    page = filtered[offset : offset + limit]
+    album_map = get_album_ids_map(db, [m.id for m in page])
+    return MediaListResponse(
+        items=[serialize_media(m, album_ids=album_map.get(m.id, [])) for m in page],
+        total=total,
+        available_tags=available_tags,
+    )
+
+
+@router.get("/{media_id}", response_model=MediaItemResponse)
+def get_media(
+    media_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MediaItemResponse:
+    item = (
+        db.query(MediaItem)
+        .filter(MediaItem.id == media_id, MediaItem.user_id == user.id, MediaItem.deleted_at.is_(None))
+        .first()
+    )
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media item not found.")
+    album_map = get_album_ids_map(db, [item.id])
+    return serialize_media(item, album_ids=album_map.get(item.id, []))
+
+
+@router.patch("/{media_id}", response_model=MediaItemResponse)
+def update_media(
+    media_id: uuid.UUID,
+    payload: UpdateMediaRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MediaItemResponse:
+    item = (
+        db.query(MediaItem)
+        .filter(MediaItem.id == media_id, MediaItem.user_id == user.id, MediaItem.deleted_at.is_(None))
+        .first()
+    )
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media item not found.")
+
+    data = payload.model_dump(exclude_unset=True)
+    if "caption" in data:
+        item.caption = data["caption"].strip() if data["caption"] else None
+    if "description" in data:
+        item.description = data["description"].strip() if data["description"] else None
+    if "tags" in data:
+        item.tags = normalize_tags(data["tags"])
+    if "taken_at" in data:
+        item.taken_at = ensure_utc(data["taken_at"]) if data["taken_at"] else None
+    if "location_label" in data:
+        item.location_label = data["location_label"].strip() if data["location_label"] else None
+    if "is_favorite" in data and data["is_favorite"] is not None:
+        item.is_favorite = bool(data["is_favorite"])
+
+    db.commit()
+    db.refresh(item)
+    album_map = get_album_ids_map(db, [item.id])
+    return serialize_media(item, album_ids=album_map.get(item.id, []))
+
+
+@router.delete("/{media_id}", response_model=MessageResponse)
+def trash_media(
+    media_id: uuid.UUID,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MessageResponse:
+    item = (
+        db.query(MediaItem)
+        .filter(MediaItem.id == media_id, MediaItem.user_id == user.id, MediaItem.deleted_at.is_(None))
+        .first()
+    )
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media item not found.")
+
+    item.deleted_at = utcnow()
+    log_activity(
+        db,
+        user_id=user.id,
+        action="media.trashed",
+        entity_type=item.media_type,
+        entity_id=str(item.id),
+        summary=f"Moved {item.original_filename} to trash",
+        ip_address=get_client_ip(request),
+    )
+    db.commit()
+    return MessageResponse(message="Moved to trash. You can restore it from Trash within 30 days.")
+
+
+@router.post("/bulk/trash", response_model=MessageResponse)
+def bulk_trash_media(
+    payload: BulkMediaIdsRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MessageResponse:
+    rows = (
+        db.query(MediaItem)
+        .filter(
+            MediaItem.user_id == user.id,
+            MediaItem.id.in_(payload.media_ids),
+            MediaItem.deleted_at.is_(None),
+        )
+        .all()
+    )
+    now = utcnow()
+    for row in rows:
+        row.deleted_at = now
+    if rows:
+        log_activity(
+            db,
+            user_id=user.id,
+            action="media.bulk_trashed",
+            entity_type="media",
+            summary=f"Moved {len(rows)} item(s) to trash",
+            ip_address=get_client_ip(request),
+        )
+    db.commit()
+    return MessageResponse(message=f"Moved {len(rows)} item(s) to trash.")
+
+
+@router.post("/bulk/favorite", response_model=MessageResponse)
+def bulk_favorite_media(
+    payload: BulkFavoriteRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> MessageResponse:
+    rows = (
+        db.query(MediaItem)
+        .filter(
+            MediaItem.user_id == user.id,
+            MediaItem.id.in_(payload.media_ids),
+            MediaItem.deleted_at.is_(None),
+        )
+        .all()
+    )
+    for row in rows:
+        row.is_favorite = payload.is_favorite
+    db.commit()
+    verb = "Added to" if payload.is_favorite else "Removed from"
+    return MessageResponse(message=f"{verb} favorites for {len(rows)} item(s).")
+
+
+@router.post("/bulk/download")
+def bulk_download_media(
+    payload: BulkMediaIdsRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    rows = (
+        db.query(MediaItem)
+        .filter(
+            MediaItem.user_id == user.id,
+            MediaItem.id.in_(payload.media_ids),
+            MediaItem.deleted_at.is_(None),
+        )
+        .all()
+    )
+    if not rows:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No matching media items found.")
+
+    storage = get_storage_provider()
+    buf = io.BytesIO()
+    used_names: dict[str, int] = {}
+
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_STORED) as zf:
+        for item in rows:
+            try:
+                data, _ = storage.get_object("originals", item.storage_key)
+            except FileNotFoundError:
+                continue
+            base_name = item.original_filename
+            if base_name in used_names:
+                used_names[base_name] += 1
+                dot = base_name.rfind(".")
+                if dot > 0:
+                    arcname = f"{base_name[:dot]}_{used_names[base_name]}{base_name[dot:]}"
+                else:
+                    arcname = f"{base_name}_{used_names[base_name]}"
+            else:
+                used_names[base_name] = 0
+                arcname = base_name
+            zf.writestr(arcname, data)
+
+    buf.seek(0)
+    filename = f"karmchive_media_{utcnow().strftime('%Y%m%d_%H%M%S')}.zip"
+    return StreamingResponse(
+        buf,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def _authorize_media_request(
+    media_id: uuid.UUID,
+    variant: str,
+    credentials: HTTPAuthorizationCredentials | None,
+    uid: str | None,
+    exp: int | None,
+    sig: str | None,
+    db: Session,
+) -> uuid.UUID:
+    """Authorize either via Bearer JWT + active session OR valid HMAC signed query params."""
+    if credentials is not None and credentials.scheme.lower() == "bearer":
+        try:
+            payload = decode_token(credentials.credentials, expected_type="access")
+            user_id = uuid.UUID(str(payload["sub"]))
+            session_id = uuid.UUID(str(payload["sid"]))
+        except Exception:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid access token.")
+        session = db.get(UserSession, session_id)
+        if (
+            session is None
+            or session.user_id != user_id
+            or session.revoked_at is not None
+            or ensure_utc(session.expires_at) <= utcnow()
+        ):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session is no longer active.")
+        return user_id
+
+    if uid and exp is not None and sig:
+        try:
+            owner_uuid = uuid.UUID(uid)
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid signature parameters.")
+        if not verify_media_signature(media_id, owner_uuid, variant, exp, sig):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Media link expired or invalid.")
+        return owner_uuid
+
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required.")
+
+
+@router.get("/{media_id}/file/{variant}")
+def serve_media_file(
+    media_id: uuid.UUID,
+    variant: Literal["thumbnail", "preview", "original", "download"],
+    request: Request,
+    uid: str | None = Query(default=None),
+    exp: int | None = Query(default=None),
+    sig: str | None = Query(default=None),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> Response:
+    authorized_user_id = _authorize_media_request(media_id, variant, credentials, uid, exp, sig, db)
+
+    # Allow serving thumbnails inside Trash when authorized (e.g. Trash preview) as long as user owns item.
+    item = (
+        db.query(MediaItem)
+        .filter(MediaItem.id == media_id, MediaItem.user_id == authorized_user_id)
+        .first()
+    )
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media item not found.")
+
+    if variant == "thumbnail":
+        if not item.thumbnail_key:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Thumbnail unavailable.")
+        bucket_kind = "thumbnails"
+        key = item.thumbnail_key
+    elif variant == "preview":
+        if item.preview_key:
+            bucket_kind = "thumbnails"
+            key = item.preview_key
+        else:
+            bucket_kind = "originals"
+            key = item.storage_key
+    else:
+        bucket_kind = "originals"
+        key = item.storage_key
+
+    storage = get_storage_provider()
+    try:
+        data, content_type = storage.get_object(bucket_kind, key)  # type: ignore[arg-type]
+    except FileNotFoundError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stored file not found.")
+
+    total_len = len(data)
+    headers: dict[str, str] = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=300",
+    }
+    if variant == "download":
+        safe_dl = item.original_filename.replace('"', "")
+        headers["Content-Disposition"] = f'attachment; filename="{safe_dl}"'
+
+    # Handle HTTP Range requests cleanly for smooth video seeking & playback.
+    range_header = request.headers.get("range")
+    if range_header and variant in ("original", "preview") and range_header.startswith("bytes="):
+        spec = range_header[len("bytes=") :].split(",")[0].strip()
+        if "-" in spec:
+            start_str, end_str = spec.split("-", 1)
+            try:
+                start = int(start_str) if start_str else 0
+                end = int(end_str) if end_str else total_len - 1
+            except ValueError:
+                raise HTTPException(status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE)
+            if start >= total_len or start < 0 or end < start:
+                return Response(
+                    status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+                    headers={"Content-Range": f"bytes */{total_len}"},
+                )
+            end = min(end, total_len - 1)
+            chunk = data[start : end + 1]
+            headers["Content-Range"] = f"bytes {start}-{end}/{total_len}"
+            headers["Content-Length"] = str(len(chunk))
+            return Response(
+                content=chunk,
+                status_code=status.HTTP_206_PARTIAL_CONTENT,
+                media_type=content_type,
+                headers=headers,
+            )
+
+    headers["Content-Length"] = str(total_len)
+    return Response(content=data, media_type=content_type, headers=headers)

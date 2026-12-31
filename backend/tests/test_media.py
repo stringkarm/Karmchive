@@ -1,0 +1,182 @@
+import io
+import zipfile
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from tests.conftest import auth_headers, register_user
+
+
+def _make_png(width: int = 640, height: int = 480, color: tuple[int, int, int] = (180, 120, 80)) -> bytes:
+    img = Image.new("RGB", (width, height), color=color)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_fake_mp4(payload: bytes = b"\x00" * 64) -> bytes:
+    # Minimal ISO BMFF header: 4-byte size + 'ftyp' + brand 'isom' + extra bytes
+    return b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2mp41" + payload
+
+
+def test_photo_upload_preserves_original_and_generates_derivatives(client: TestClient) -> None:
+    reg = register_user(client)
+    headers = auth_headers(reg["access_token"])
+    raw_png = _make_png()
+
+    up = client.post(
+        "/api/v1/media/upload",
+        files={"file": ("sunset.png", raw_png, "image/png")},
+        data={
+            "caption": "Manila Bay Sunset",
+            "tags": "sunset, manila, favorites",
+            "location_label": "Roxas Blvd",
+            "taken_at": "2026-06-15T18:00:00Z",
+        },
+        headers=headers,
+    )
+    assert up.status_code == 201, up.text
+    item = up.json()
+    assert item["media_type"] == "photo"
+    assert item["width"] == 640
+    assert item["height"] == 480
+    assert item["file_size_bytes"] == len(raw_png)
+    assert item["thumbnail_size_bytes"] > 0
+    assert item["thumbnail_url"]
+    assert item["preview_url"]
+    assert "sunset" in item["tags"]
+
+    # Signed original URL returns exact untouched bytes!
+    orig_resp = client.get(item["original_url"])
+    assert orig_resp.status_code == 200
+    assert orig_resp.content == raw_png
+
+    # Signed thumbnail is WebP.
+    thumb_resp = client.get(item["thumbnail_url"])
+    assert thumb_resp.status_code == 200
+    assert thumb_resp.headers["content-type"] == "image/webp"
+
+    # Download endpoint sets attachment disposition.
+    dl_resp = client.get(item["download_url"])
+    assert dl_resp.status_code == 200
+    assert "attachment" in dl_resp.headers.get("content-disposition", "")
+    assert dl_resp.content == raw_png
+
+    # Tampered signature rejected.
+    tampered = item["original_url"][:-4] + "0000"
+    assert client.get(tampered).status_code == 401
+
+    # Unauthenticated request rejected.
+    assert client.get(f"/api/v1/media/{item['id']}/file/original").status_code == 401
+
+    # Storage accounting reflects original + thumbnail + preview.
+    me = client.get("/api/v1/users/me", headers=headers).json()
+    assert me["storage"]["used_bytes"] == item["file_size_bytes"] + item["thumbnail_size_bytes"]
+
+
+def test_video_upload_range_streaming_and_validation(client: TestClient) -> None:
+    reg = register_user(client)
+    headers = auth_headers(reg["access_token"])
+
+    # Bogus non-video .mp4 rejected.
+    bad = client.post(
+        "/api/v1/media/upload",
+        files={"file": ("fake.mp4", b"not a real video file", "video/mp4")},
+        headers=headers,
+    )
+    assert bad.status_code == 415
+
+    # Unsupported extension rejected.
+    bad_ext = client.post(
+        "/api/v1/media/upload",
+        files={"file": ("malware.exe", b"MZ123", "application/octet-stream")},
+        headers=headers,
+    )
+    assert bad_ext.status_code == 415
+
+    # Valid MP4 with poster image succeeds & supports HTTP Range 206.
+    raw_mp4 = _make_fake_mp4(b"ABCDEFGH" * 20)
+    poster = _make_png(320, 180)
+    up = client.post(
+        "/api/v1/media/upload",
+        files={
+            "file": ("birthday.mp4", raw_mp4, "video/mp4"),
+            "poster": ("poster.png", poster, "image/png"),
+        },
+        data={"caption": "Birthday toast"},
+        headers=headers,
+    )
+    assert up.status_code == 201, up.text
+    vid = up.json()
+    assert vid["media_type"] == "video"
+    assert vid["thumbnail_url"] is not None
+
+    ranged = client.get(vid["original_url"], headers={"Range": "bytes=0-15"})
+    assert ranged.status_code == 206
+    assert ranged.content == raw_mp4[0:16]
+    assert ranged.headers["content-range"] == f"bytes 0-15/{len(raw_mp4)}"
+
+
+def test_media_update_filter_sort_and_bulk_zip_download(client: TestClient) -> None:
+    reg = register_user(client)
+    headers = auth_headers(reg["access_token"])
+
+    p1_bytes = _make_png(200, 200, (100, 100, 100))
+    p2_bytes = _make_png(200, 200, (200, 150, 100))
+
+    m1 = client.post(
+        "/api/v1/media/upload",
+        files={"file": ("pic.png", p1_bytes, "image/png")},
+        data={"caption": "Alpha memory", "tags": "trip", "taken_at": "2025-01-01T10:00:00Z"},
+        headers=headers,
+    ).json()
+    m2 = client.post(
+        "/api/v1/media/upload",
+        files={"file": ("pic.png", p2_bytes, "image/png")},
+        data={"caption": "Beta memory", "tags": "home", "taken_at": "2026-01-01T10:00:00Z"},
+        headers=headers,
+    ).json()
+
+    # Edit caption & favorite.
+    upd = client.patch(
+        f"/api/v1/media/{m1['id']}",
+        json={"caption": "Alpha updated", "is_favorite": True, "tags": ["trip", "baguio"]},
+        headers=headers,
+    )
+    assert upd.status_code == 200
+    assert upd.json()["is_favorite"] is True
+
+    # Filter by favorite & tag.
+    favs = client.get("/api/v1/media?favorite=true", headers=headers).json()
+    assert favs["total"] == 1
+    assert favs["items"][0]["id"] == m1["id"]
+
+    by_tag = client.get("/api/v1/media?tag=baguio", headers=headers).json()
+    assert by_tag["total"] == 1
+
+    # Bulk ZIP download deduplicates identical filenames & preserves exact bytes.
+    zip_resp = client.post(
+        "/api/v1/media/bulk/download",
+        json={"media_ids": [m1["id"], m2["id"]]},
+        headers=headers,
+    )
+    assert zip_resp.status_code == 200
+    assert zip_resp.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
+        names = sorted(zf.namelist())
+        assert len(names) == 2
+        assert names == ["pic.png", "pic_1.png"]
+        contents = {zf.read(n) for n in names}
+        assert p1_bytes in contents
+        assert p2_bytes in contents
+
+    # Bulk favorite off + bulk trash.
+    client.post(
+        "/api/v1/media/bulk/favorite",
+        json={"media_ids": [m1["id"]], "is_favorite": False},
+        headers=headers,
+    )
+    assert client.get("/api/v1/media?favorite=true", headers=headers).json()["total"] == 0
+
+    client.post("/api/v1/media/bulk/trash", json={"media_ids": [m1["id"]]}, headers=headers)
+    assert client.get("/api/v1/media", headers=headers).json()["total"] == 1
