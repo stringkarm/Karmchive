@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -34,7 +35,7 @@ class Settings(BaseSettings):
     PASSWORD_RESET_EXPIRE_MINUTES: int = 60
     TWO_FA_CHALLENGE_EXPIRE_MINUTES: int = 5
 
-    STORAGE_PROVIDER: Literal["local", "s3"] = "local"
+    STORAGE_PROVIDER: Literal["local", "s3", "vercel_blob"] = "local"
     LOCAL_STORAGE_PATH: str = "./storage_data"
     S3_ENDPOINT_URL: str | None = None
     S3_ACCESS_KEY: str | None = None
@@ -60,8 +61,26 @@ class Settings(BaseSettings):
     TRASH_RETENTION_DAYS: int = 30
 
     @property
+    def resolved_database_url(self) -> str:
+        if os.getenv("VERCEL") and self.DATABASE_URL.startswith("sqlite"):
+            for env_name in ("POSTGRES_URL", "POSTGRES_PRISMA_URL", "SUPABASE_DATABASE_URL"):
+                value = os.getenv(env_name, "").strip()
+                if value:
+                    return value
+        return self.DATABASE_URL
+
+    @property
     def cors_origins_list(self) -> list[str]:
-        return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+        origins = [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+        extras = ["https://karmchive.vercel.app"]
+        for env_name in ("VERCEL_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
+            host = os.getenv(env_name, "").strip().removeprefix("https://").removeprefix("http://")
+            if host:
+                extras.append(f"https://{host}")
+        for item in extras:
+            if item not in origins:
+                origins.append(item)
+        return origins
 
     @property
     def local_storage_dir(self) -> Path:

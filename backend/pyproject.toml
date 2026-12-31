@@ -21,6 +21,7 @@ dependencies = [
     "boto3>=1.35.0",
     "cryptography>=44.0.0",
     "tzdata>=2024.2",
+    "vercel>=0.3.0",
 ]
 
 [dependency-groups]

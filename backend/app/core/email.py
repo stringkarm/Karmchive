@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import smtplib
 import uuid
 from dataclasses import dataclass, field
@@ -84,20 +85,29 @@ class EmailService:
         settings = get_settings()
         if settings.APP_ENV == "test":
             return
-        dev_dir: Path = settings.local_storage_dir / "dev_emails"
-        dev_dir.mkdir(parents=True, exist_ok=True)
-        filename = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}_{email.template}.json"
-        payload = {
-            "to": email.to_email,
-            "subject": email.subject,
-            "template": email.template,
-            "sent_at": email.sent_at,
-            "text_body": email.text_body,
-            "html_body": email.html_body,
-            "metadata": email.metadata,
-        }
-        (dev_dir / filename).write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        logger.info("DEV email written to %s (template=%s)", filename, email.template)
+        if os.getenv("VERCEL"):
+            logger.info(
+                "EMAIL_PROVIDER=dev on Vercel: skipping disk write (template=%s)",
+                email.template,
+            )
+            return
+        try:
+            dev_dir: Path = settings.local_storage_dir / "dev_emails"
+            dev_dir.mkdir(parents=True, exist_ok=True)
+            filename = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}_{email.template}.json"
+            payload = {
+                "to": email.to_email,
+                "subject": email.subject,
+                "template": email.template,
+                "sent_at": email.sent_at,
+                "text_body": email.text_body,
+                "html_body": email.html_body,
+                "metadata": email.metadata,
+            }
+            (dev_dir / filename).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            logger.info("DEV email written to %s (template=%s)", filename, email.template)
+        except OSError as exc:
+            logger.warning("Could not persist dev email to filesystem: %s", exc)
 
     def send_verification_email(self, to_email: str, display_name: str, token: str) -> None:
         settings = get_settings()
@@ -111,16 +121,16 @@ class EmailService:
             f"If you did not create this account, you can safely ignore this message.\n"
         )
         html_body = f"""
-        <div style="font-family: 'Plus Jakarta Sans', Arial, sans-serif; background:#FAF7F2; padding:32px; color:#231F1D;">
-          <div style="max-width:520px; margin:0 auto; background:#FFFDF9; border:1px solid #E8DFD1; border-radius:14px; padding:32px;">
-            <h1 style="font-family: Georgia, serif; font-size:24px; margin:0 0 8px;">KARMCHIVE</h1>
-            <p style="font-size:13px; color:#7A5C48; margin:0 0 24px;">Your life, your stories, your memories — kept forever.</p>
+        <div style="font-family: 'Plus Jakarta Sans', Arial, sans-serif; background:#FAFAFA; padding:32px; color:#111111;">
+          <div style="max-width:520px; margin:0 auto; background:#FFFFFF; border:1px solid #E5E5E5; border-radius:14px; padding:32px;">
+            <h1 style="font-family: Georgia, serif; font-size:24px; margin:0 0 8px; color:#111111;">KARMCHIVE</h1>
+            <p style="font-size:13px; color:#525252; margin:0 0 24px;">Your life, your stories, your memories — kept forever.</p>
             <p style="font-size:15px; line-height:1.6;">Hello {display_name},</p>
             <p style="font-size:15px; line-height:1.6;">Confirm your email address to protect and recover your personal archive across any device.</p>
             <p style="margin:28px 0;">
-              <a href="{verify_url}" style="background:#7A5C48; color:#FFFDF9; padding:12px 24px; border-radius:8px; text-decoration:none; font-weight:600;">Verify Email Address</a>
+              <a href="{verify_url}" style="background:#111111; color:#FFFFFF; padding:12px 24px; border-radius:8px; text-decoration:none; font-weight:600;">Verify Email Address</a>
             </p>
-            <p style="font-size:13px; color:#665E57;">This link expires in {settings.EMAIL_VERIFICATION_EXPIRE_HOURS} hours.</p>
+            <p style="font-size:13px; color:#737373;">This link expires in {settings.EMAIL_VERIFICATION_EXPIRE_HOURS} hours.</p>
           </div>
         </div>
         """
@@ -147,16 +157,16 @@ class EmailService:
             f"If you did not request this, you can safely ignore this email.\n"
         )
         html_body = f"""
-        <div style="font-family: 'Plus Jakarta Sans', Arial, sans-serif; background:#FAF7F2; padding:32px; color:#231F1D;">
-          <div style="max-width:520px; margin:0 auto; background:#FFFDF9; border:1px solid #E8DFD1; border-radius:14px; padding:32px;">
-            <h1 style="font-family: Georgia, serif; font-size:24px; margin:0 0 8px;">KARMCHIVE</h1>
-            <p style="font-size:13px; color:#7A5C48; margin:0 0 24px;">Password Reset Request</p>
+        <div style="font-family: 'Plus Jakarta Sans', Arial, sans-serif; background:#FAFAFA; padding:32px; color:#111111;">
+          <div style="max-width:520px; margin:0 auto; background:#FFFFFF; border:1px solid #E5E5E5; border-radius:14px; padding:32px;">
+            <h1 style="font-family: Georgia, serif; font-size:24px; margin:0 0 8px; color:#111111;">KARMCHIVE</h1>
+            <p style="font-size:13px; color:#525252; margin:0 0 24px;">Password Reset Request</p>
             <p style="font-size:15px; line-height:1.6;">Hello {display_name},</p>
             <p style="font-size:15px; line-height:1.6;">Click the button below to set a new password for your archive. Resetting your password will sign out all other active devices.</p>
             <p style="margin:28px 0;">
-              <a href="{reset_url}" style="background:#7A5C48; color:#FFFDF9; padding:12px 24px; border-radius:8px; text-decoration:none; font-weight:600;">Reset Password</a>
+              <a href="{reset_url}" style="background:#111111; color:#FFFFFF; padding:12px 24px; border-radius:8px; text-decoration:none; font-weight:600;">Reset Password</a>
             </p>
-            <p style="font-size:13px; color:#665E57;">This link expires in {settings.PASSWORD_RESET_EXPIRE_MINUTES} minutes.</p>
+            <p style="font-size:13px; color:#737373;">This link expires in {settings.PASSWORD_RESET_EXPIRE_MINUTES} minutes.</p>
           </div>
         </div>
         """

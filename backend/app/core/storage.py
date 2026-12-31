@@ -1,4 +1,5 @@
 import mimetypes
+import os
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Literal
@@ -114,7 +115,7 @@ class S3StorageProvider(StorageProvider):
             aws_access_key_id=access_key,
             aws_secret_access_key=secret_key,
             region_name=region,
-            config=Config(signature_version="s3v4"),
+            config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
         )
 
     def _bucket(self, bucket_kind: BucketKind) -> str:
@@ -151,6 +152,63 @@ class S3StorageProvider(StorageProvider):
             return False
 
 
+class VercelBlobStorageProvider(StorageProvider):
+    """Private Vercel Blob object storage provider with originals/ and thumbnails/ prefixes."""
+
+    def __init__(self) -> None:
+        try:
+            from vercel.blob import BlobNotFoundError
+            from vercel.blob import sync as blob_sync
+        except ImportError as exc:
+            raise StorageError("The 'vercel' package is required for vercel_blob storage.") from exc
+
+        self._blob_sync = blob_sync
+        self._not_found_error = BlobNotFoundError
+
+    def _pathname(self, bucket_kind: BucketKind, key: str) -> str:
+        safe_key = _validate_key(key)
+        return f"{bucket_kind}/{safe_key}"
+
+    def put_object(self, bucket_kind: BucketKind, key: str, data: bytes, content_type: str) -> None:
+        pathname = self._pathname(bucket_kind, key)
+        self._blob_sync.put_blob(
+            pathname,
+            data,
+            access="private",
+            content_length=len(data),
+            content_type=content_type,
+            add_random_suffix=False,
+            allow_overwrite=True,
+        )
+
+    def get_object(self, bucket_kind: BucketKind, key: str) -> tuple[bytes, str]:
+        pathname = self._pathname(bucket_kind, key)
+        try:
+            result = self._blob_sync.get_blob(pathname, access="private")
+        except self._not_found_error as exc:
+            raise FileNotFoundError(f"Storage object not found: {pathname}") from exc
+        content_type = result.metadata.content_type
+        if not content_type:
+            guessed, _ = mimetypes.guess_type(pathname)
+            content_type = guessed or "application/octet-stream"
+        return result.body, content_type
+
+    def delete_object(self, bucket_kind: BucketKind, key: str) -> None:
+        pathname = self._pathname(bucket_kind, key)
+        try:
+            self._blob_sync.delete_blob(pathname)
+        except self._not_found_error:
+            return
+
+    def exists(self, bucket_kind: BucketKind, key: str) -> bool:
+        pathname = self._pathname(bucket_kind, key)
+        try:
+            self._blob_sync.head_blob(pathname)
+            return True
+        except self._not_found_error:
+            return False
+
+
 _storage_instance: StorageProvider | None = None
 
 
@@ -159,7 +217,14 @@ def get_storage_provider() -> StorageProvider:
     global _storage_instance
     if _storage_instance is None:
         settings = get_settings()
-        if settings.STORAGE_PROVIDER == "s3":
+        use_vercel_blob = settings.STORAGE_PROVIDER == "vercel_blob" or (
+            bool(os.getenv("VERCEL"))
+            and settings.STORAGE_PROVIDER == "local"
+            and bool(os.getenv("BLOB_READ_WRITE_TOKEN") or os.getenv("BLOB_STORE_ID"))
+        )
+        if use_vercel_blob:
+            _storage_instance = VercelBlobStorageProvider()
+        elif settings.STORAGE_PROVIDER == "s3":
             _storage_instance = S3StorageProvider(
                 endpoint_url=settings.S3_ENDPOINT_URL,
                 access_key=settings.S3_ACCESS_KEY,
