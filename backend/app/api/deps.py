@@ -7,6 +7,7 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session, joinedload
 
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import decode_token, ensure_utc, utcnow
 from app.models.user import User, UserSession
@@ -76,6 +77,10 @@ def get_current_auth_context(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Account is unavailable or deactivated.",
         )
+
+    if user.role != "admin" and user.email.lower() in get_settings().admin_emails_list:
+        user.role = "admin"
+        db.commit()
 
     if now - ensure_utc(session.last_active_at) > timedelta(seconds=60):
         session.last_active_at = now

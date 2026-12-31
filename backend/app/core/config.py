@@ -60,6 +60,13 @@ class Settings(BaseSettings):
     SIGNED_MEDIA_URL_TTL_SECONDS: int = 3600  # 1 hour
     TRASH_RETENTION_DAYS: int = 30
 
+    # Comma-separated emails that are automatically granted the administrator role.
+    ADMIN_EMAILS: str = ""
+
+    @property
+    def admin_emails_list(self) -> list[str]:
+        return [e.strip().lower() for e in self.ADMIN_EMAILS.split(",") if e.strip()]
+
     @property
     def resolved_database_url(self) -> str:
         if os.getenv("VERCEL") and self.DATABASE_URL.startswith("sqlite"):

@@ -1,4 +1,5 @@
 import io
+import logging
 import os
 import uuid
 import zipfile
@@ -54,6 +55,8 @@ from app.services.media_service import (
     serialize_media,
 )
 from app.services.user_service import log_activity
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/media", tags=["Media Archive"])
 
@@ -1075,6 +1078,12 @@ def serve_media_file(
                 chunk, content_type = storage.get_range(bucket_kind, key, start, end)  # type: ignore[arg-type]
             except FileNotFoundError:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stored file not found.")
+            except Exception:
+                logger.exception("Storage range read failed for media %s", media_id)
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Cloud storage is temporarily unavailable.",
+                )
             headers["Content-Range"] = f"bytes {start}-{end}/{total_len}"
             headers["Content-Length"] = str(len(chunk))
             return StreamingResponse(
@@ -1088,6 +1097,12 @@ def serve_media_file(
         chunks, content_type, total_len = storage.iter_object(bucket_kind, key)  # type: ignore[arg-type]
     except FileNotFoundError:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stored file not found.")
+    except Exception:
+        logger.exception("Storage read failed for media %s", media_id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Cloud storage is temporarily unavailable.",
+        )
 
     if total_len is not None:
         headers["Content-Length"] = str(total_len)

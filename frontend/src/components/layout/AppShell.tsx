@@ -78,7 +78,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   const renderNavLinks = (isCollapsed = false, onNavigate?: () => void) => (
     <div className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
-      {NAV_GROUPS.map((group) => (
+      {NAV_GROUPS.filter((g) => !g.adminOnly || user?.role === "admin").map((group) => (
         <div key={group.title}>
           {!isCollapsed && (
             <p className="px-2.5 mb-1.5 text-[11px] font-semibold uppercase tracking-[0.12em] text-subtle">

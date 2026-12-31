@@ -11,6 +11,8 @@ import { UploadQueueProvider } from "@/contexts/UploadQueueContext";
 import { ALL_NAV_ITEMS } from "@/lib/navigation";
 import { AlbumDetailPage } from "@/pages/AlbumDetailPage";
 import { AlbumsPage } from "@/pages/AlbumsPage";
+import { AdminPage } from "@/pages/AdminPage";
+import { MediaUploadReviewPage } from "@/pages/MediaUploadReviewPage";
 import { BackupPage } from "@/pages/BackupPage";
 import { CalendarPage } from "@/pages/CalendarPage";
 import { DashboardPage } from "@/pages/DashboardPage";
@@ -71,6 +73,7 @@ function AppRoutes() {
     "/backup",
     "/notifications",
     "/vault",
+    "/admin",
   ]);
   const roadmapItems = ALL_NAV_ITEMS.filter((item) => !livePaths.has(item.path));
 
@@ -119,6 +122,22 @@ function AppRoutes() {
         element={
           <ProtectedRoute>
             <MediaArchivePage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/media/upload"
+        element={
+          <ProtectedRoute>
+            <MediaUploadReviewPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/admin"
+        element={
+          <ProtectedRoute>
+            <AdminPage />
           </ProtectedRoute>
         }
       />

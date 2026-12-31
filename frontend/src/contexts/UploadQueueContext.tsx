@@ -123,6 +123,17 @@ interface UploadQueueContextValue {
 
 const UploadQueueContext = createContext<UploadQueueContextValue | null>(null);
 
+function friendlyUploadError(err: unknown): Error {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  if (err instanceof ApiError) return err;
+  if (/blob|forbidden|403|store|quota|suspend|token/i.test(raw)) {
+    return new Error(
+      "Cloud storage rejected this upload. The storage may be full or unavailable — please contact the administrator."
+    );
+  }
+  return err instanceof Error ? err : new Error("Upload failed.");
+}
+
 function isSupportedMediaFile(file: File): { ok: boolean; isVideo: boolean } {
   const lower = file.name.toLowerCase();
   const ext = lower.includes(".") ? lower.slice(lower.lastIndexOf(".")) : "";
@@ -338,6 +349,72 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
+  const uploadViaBlob = useCallback(
+    async (
+      entry: PendingUploadItem,
+      init: DirectInitResponse,
+      thumbPromise: Promise<{
+        blob: Blob;
+        previewUrl: string;
+        width?: number;
+        height?: number;
+      } | null>,
+      takenAtIso: string | undefined
+    ): Promise<MediaItem> => {
+      const tokenResp = await fetch("/api/v1/media/direct/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ upload_grant_token: init.upload_grant_token }),
+      });
+      if (!tokenResp.ok) {
+        let msg = `Could not authorize upload (${tokenResp.status})`;
+        try {
+          const errJson = await tokenResp.json();
+          if (typeof errJson?.detail === "string") msg = errJson.detail;
+        } catch {
+          // ignore
+        }
+        throw new ApiError(msg, tokenResp.status);
+      }
+      const { clientToken } = (await tokenResp.json()) as { clientToken: string };
+
+      const [, thumb] = await Promise.all([
+        put(init.pathname!, entry.file, {
+          access: "private",
+          token: clientToken,
+          contentType: init.mime_type || entry.file.type || undefined,
+          multipart: entry.fileSizeBytes > 4 * 1024 * 1024,
+          onUploadProgress: ({ percentage }) => {
+            const scaled = Math.min(92, Math.max(4, Math.round(percentage * 0.92)));
+            updateItem(entry.tempId, { progress: scaled });
+          },
+        }),
+        thumbPromise,
+      ]);
+
+      const fd = new FormData();
+      fd.append("media_id", init.media_id!);
+      fd.append("storage_key", init.storage_key!);
+      fd.append("original_filename", entry.originalFilename);
+      if (init.mime_type || entry.file.type) {
+        fd.append("mime_type", init.mime_type || entry.file.type);
+      }
+      if (entry.albumId) fd.append("album_id", entry.albumId);
+      if (entry.replaceMediaId) fd.append("replace_media_id", entry.replaceMediaId);
+      if (takenAtIso) fd.append("taken_at", takenAtIso);
+      if (thumb?.width) fd.append("width", String(thumb.width));
+      if (thumb?.height) fd.append("height", String(thumb.height));
+      if (thumb?.blob) fd.append("poster", thumb.blob, "thumb.jpg");
+
+      updateItem(entry.tempId, { progress: 96 });
+      return await apiRequest<MediaItem>("/media/direct/complete", {
+        method: "POST",
+        body: fd,
+      });
+    },
+    [updateItem]
+  );
+
   const uploadSingle = useCallback(
     async (entry: PendingUploadItem): Promise<MediaItem> => {
       const takenAtIso = entry.takenDate ? `${entry.takenDate}T12:00:00Z` : undefined;
@@ -374,56 +451,12 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
         init.pathname &&
         init.upload_grant_token
       ) {
-        const tokenResp = await fetch("/api/v1/media/direct/token", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ upload_grant_token: init.upload_grant_token }),
-        });
-        if (!tokenResp.ok) {
-          let msg = `Could not authorize upload (${tokenResp.status})`;
-          try {
-            const errJson = await tokenResp.json();
-            if (typeof errJson?.detail === "string") msg = errJson.detail;
-          } catch {
-            // ignore
-          }
-          throw new ApiError(msg, tokenResp.status);
+        try {
+          return await uploadViaBlob(entry, init, thumbPromise, takenAtIso);
+        } catch (err) {
+          // Small files can still go through the API when direct cloud upload is unavailable.
+          if (entry.fileSizeBytes > 4 * 1024 * 1024) throw friendlyUploadError(err);
         }
-        const { clientToken } = (await tokenResp.json()) as { clientToken: string };
-
-        const [, thumb] = await Promise.all([
-          put(init.pathname, entry.file, {
-            access: "private",
-            token: clientToken,
-            contentType: init.mime_type || entry.file.type || undefined,
-            multipart: entry.fileSizeBytes > 4 * 1024 * 1024,
-            onUploadProgress: ({ percentage }) => {
-              const scaled = Math.min(92, Math.max(4, Math.round(percentage * 0.92)));
-              updateItem(entry.tempId, { progress: scaled });
-            },
-          }),
-          thumbPromise,
-        ]);
-
-        const fd = new FormData();
-        fd.append("media_id", init.media_id);
-        fd.append("storage_key", init.storage_key);
-        fd.append("original_filename", entry.originalFilename);
-        if (init.mime_type || entry.file.type) {
-          fd.append("mime_type", init.mime_type || entry.file.type);
-        }
-        if (entry.albumId) fd.append("album_id", entry.albumId);
-        if (entry.replaceMediaId) fd.append("replace_media_id", entry.replaceMediaId);
-        if (takenAtIso) fd.append("taken_at", takenAtIso);
-        if (thumb?.width) fd.append("width", String(thumb.width));
-        if (thumb?.height) fd.append("height", String(thumb.height));
-        if (thumb?.blob) fd.append("poster", thumb.blob, "thumb.jpg");
-
-        updateItem(entry.tempId, { progress: 96 });
-        return await apiRequest<MediaItem>("/media/direct/complete", {
-          method: "POST",
-          body: fd,
-        });
       }
 
       // Local dev / S3 proxy fallback
@@ -441,9 +474,11 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
         onProgress: (percent) => {
           updateItem(entry.tempId, { progress: Math.max(4, percent) });
         },
+      }).catch((err) => {
+        throw friendlyUploadError(err);
       });
     },
-    [updateItem]
+    [updateItem, uploadViaBlob]
   );
 
   const pumpWorkers = useCallback(() => {

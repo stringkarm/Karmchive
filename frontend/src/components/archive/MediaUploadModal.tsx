@@ -1,4 +1,5 @@
 import { useRef, useState, type DragEvent } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { Camera, Images, Video } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -32,15 +33,23 @@ export function MediaUploadModal({
   const [dragActive, setDragActive] = useState(false);
 
   const { enqueueFiles } = useUploadQueue();
+  const navigate = useNavigate();
+  const location = useLocation();
 
   const attachImmediately = (fileList: FileList | File[]) => {
+    const selected = fileList.length;
     const added = enqueueFiles(fileList, {
       albumId: defaultAlbumId,
       takenDate: defaultTakenDate,
     });
     if (added > 0) {
-      // Close immediately so photos appear straight in the gallery with zero waiting!
       onOpenChange(false);
+      // Multiple files: open a dedicated progress page for the whole batch.
+      if (selected > 1) {
+        navigate("/media/upload", {
+          state: { returnTo: location.pathname + location.search },
+        });
+      }
     }
   };
 

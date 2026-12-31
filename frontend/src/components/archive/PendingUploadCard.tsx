@@ -18,9 +18,9 @@ export function PendingUploadCard({
   return (
     <div
       className={cn(
-        "relative rounded-xl overflow-hidden border bg-surface-muted select-none",
-        isMasonry ? "mb-3 break-inside-avoid h-44" : "aspect-square",
-        isError ? "border-danger/60" : "border-border"
+        "relative overflow-hidden bg-surface-muted select-none",
+        isMasonry ? "mb-0.5 break-inside-avoid h-44" : "aspect-square",
+        isError && "ring-2 ring-inset ring-danger/60"
       )}
     >
       {item.previewUrl ? (

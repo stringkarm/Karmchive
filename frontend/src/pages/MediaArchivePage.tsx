@@ -264,9 +264,9 @@ export function MediaArchivePage() {
         key={item.id}
         onClick={() => handleCardClick(item)}
         className={cn(
-          "group relative rounded-xl overflow-hidden border bg-surface-muted cursor-pointer transition-all",
-          isMasonry ? "mb-3 break-inside-avoid" : "aspect-square",
-          checked ? "border-accent ring-2 ring-accent/40" : "border-border hover:border-accent/50"
+          "group relative overflow-hidden bg-surface-muted cursor-pointer transition-all",
+          isMasonry ? "mb-0.5 break-inside-avoid" : "aspect-square",
+          checked && "ring-2 ring-inset ring-accent"
         )}
       >
         {item.thumbnail_url ? (
@@ -274,8 +274,11 @@ export function MediaArchivePage() {
             src={item.thumbnail_url}
             alt={item.caption || item.original_filename}
             loading="lazy"
+            onError={(e) => {
+              e.currentTarget.style.visibility = "hidden";
+            }}
             className={cn(
-              "w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]",
+              "w-full object-cover",
               isMasonry ? "h-auto" : "h-full"
             )}
           />
@@ -302,30 +305,29 @@ export function MediaArchivePage() {
           />
         )}
 
-        {/* Video badge */}
+        {/* Video badge (iOS style, bottom-right) */}
         {item.media_type === "video" && (
-          <div className="absolute top-2 left-2 rounded-md bg-black/65 text-white px-2 py-0.5 text-[10px] font-medium inline-flex items-center gap-1">
-            <Play className="h-2.5 w-2.5 fill-white" />
-            Video
+          <div className="absolute bottom-1.5 right-1.5 text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.7)] inline-flex items-center">
+            <Play className="h-3.5 w-3.5 fill-white" />
           </div>
         )}
 
-        {/* Favorite icon */}
+        {/* Favorite icon (iOS style, bottom-left) */}
         {item.is_favorite && !selectMode && (
-          <div className="absolute top-2 right-2 h-6.5 w-6.5 rounded-full bg-black/55 flex items-center justify-center">
-            <Heart className="h-3.5 w-3.5 fill-[#E07A70] text-[#E07A70]" />
+          <div className="absolute bottom-1.5 left-1.5 drop-shadow-[0_1px_2px_rgba(0,0,0,0.7)]">
+            <Heart className="h-3.5 w-3.5 fill-white text-white" />
           </div>
         )}
 
         {/* Selection checkbox */}
         {selectMode && (
-          <div className="absolute top-2 right-2 h-7 w-7 rounded-md bg-black/60 text-white flex items-center justify-center">
-            {checked ? <CheckSquare className="h-4.5 w-4.5 text-[#D4AE8E]" /> : <Square className="h-4.5 w-4.5" />}
+          <div className="absolute bottom-1.5 right-1.5 h-6 w-6 rounded-full bg-black/45 text-white flex items-center justify-center">
+            {checked ? <CheckSquare className="h-4 w-4 text-[#7CC4FF]" /> : <Square className="h-4 w-4" />}
           </div>
         )}
 
-        {/* Hover caption & quick Share / Delete */}
-        <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/30 to-transparent p-2.5 opacity-0 group-hover:opacity-100 transition-opacity flex items-end justify-between gap-2">
+        {/* Hover caption & quick Share / Delete (desktop only) */}
+        <div className="max-lg:hidden absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 via-black/30 to-transparent p-2.5 opacity-0 group-hover:opacity-100 transition-opacity flex items-end justify-between gap-2">
           <div className="min-w-0">
             <p className="text-xs font-medium text-white truncate">{item.caption || item.original_filename}</p>
             <p className="text-[10px] text-white/75">{formatBytes(item.file_size_bytes)}</p>
@@ -368,9 +370,9 @@ export function MediaArchivePage() {
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
-          <h2 className="font-display text-3xl font-semibold text-foreground">Photos & Videos</h2>
+          <h2 className="font-display text-4xl font-bold tracking-tight text-foreground">Library</h2>
           <p className="text-sm text-muted mt-0.5">
-            {items.length} item(s) · Originals preserved untouched with separate optimized thumbnails.
+            {items.length} photos &amp; videos
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -597,7 +599,7 @@ export function MediaArchivePage() {
           </div>
         )
       ) : loading && visiblePending.length === 0 ? (
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+        <div className="grid grid-cols-3 sm:grid-cols-4 lg:grid-cols-7 gap-0.5">
           {[...Array(10)].map((_, i) => (
             <div key={i} className="aspect-square rounded-xl bg-surface-muted animate-pulse border border-border" />
           ))}
@@ -621,7 +623,7 @@ export function MediaArchivePage() {
           className="py-16"
         />
       ) : viewMode === "masonry" ? (
-        <div className="columns-2 sm:columns-3 lg:columns-4 xl:columns-5 gap-3">
+        <div className="columns-3 sm:columns-4 lg:columns-5 xl:columns-6 gap-0.5">
           {visiblePending.map((p) => (
             <PendingUploadCard
               key={p.tempId}
@@ -634,16 +636,16 @@ export function MediaArchivePage() {
           {items.map((item) => renderCard(item, true))}
         </div>
       ) : viewMode === "timeline" ? (
-        <div className="space-y-8">
+        <div className="space-y-6">
           {visiblePending.length > 0 && (
-            <div className="space-y-3">
-              <h3 className="font-display text-2xl font-semibold text-foreground border-b border-border pb-1.5">
+            <div className="space-y-2">
+              <h3 className="text-lg font-bold text-foreground">
                 Just Added
                 <span className="ml-2 text-xs font-sans font-normal text-subtle">
                   {visiblePending.length} syncing
                 </span>
               </h3>
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
+              <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-7 xl:grid-cols-8 gap-0.5 rounded-lg overflow-hidden">
                 {visiblePending.map((p) => (
                   <PendingUploadCard
                     key={p.tempId}
@@ -656,21 +658,21 @@ export function MediaArchivePage() {
             </div>
           )}
           {timelineGroups.map((group) => (
-            <div key={group.label} className="space-y-3">
-              <h3 className="font-display text-2xl font-semibold text-foreground border-b border-border pb-1.5">
+            <div key={group.label} className="space-y-2">
+              <h3 className="text-lg font-bold text-foreground">
                 {group.label}
                 <span className="ml-2 text-xs font-sans font-normal text-subtle">
-                  {group.items.length} item(s)
+                  {group.items.length}
                 </span>
               </h3>
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
+              <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-7 xl:grid-cols-8 gap-0.5 rounded-lg overflow-hidden">
                 {group.items.map((item) => renderCard(item))}
               </div>
             </div>
           ))}
         </div>
       ) : (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
+        <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-7 xl:grid-cols-8 gap-0.5 rounded-lg overflow-hidden">
           {visiblePending.map((p) => (
             <PendingUploadCard
               key={p.tempId}

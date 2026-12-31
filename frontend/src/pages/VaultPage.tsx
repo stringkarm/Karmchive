@@ -147,7 +147,7 @@ export function VaultPage() {
     setPreviewItem(null);
     setPreviewShowSecret(false);
     setUnlockPass("");
-    if (!silent) toast.info("Private Vault locked.");
+    if (!silent) toast.info("Private Notes locked.");
   }, []);
 
   const loadConfig = useCallback(async () => {
@@ -260,7 +260,7 @@ export function VaultPage() {
       setDek(activeDek);
       setUnlockPass("");
       await fetchAndDecryptItems(activeDek);
-      toast.success("Private Vault unlocked locally.");
+      toast.success("Private Notes unlocked locally.");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not unlock vault.");
     } finally {
@@ -460,7 +460,7 @@ export function VaultPage() {
             <div className="h-12 w-12 rounded-xl bg-accent-soft text-accent flex items-center justify-center mb-2">
               <ShieldCheck className="h-6 w-6" />
             </div>
-            <CardTitle className="text-3xl">Set up your Private Vault</CardTitle>
+            <CardTitle className="text-3xl">Set up your Private Notes</CardTitle>
             <CardDescription className="leading-relaxed">
               Your Private Vault uses <strong>zero-knowledge client-side encryption</strong> (AES-256-GCM + PBKDF2-SHA256, 600,000 iterations).
               Your master passphrase and secrets are encrypted in this browser and are <strong>never</strong> readable by the KARMCHIVE server.
@@ -516,9 +516,9 @@ export function VaultPage() {
             <div className="h-14 w-14 rounded-2xl bg-accent-soft text-accent flex items-center justify-center mb-2">
               <Lock className="h-7 w-7" />
             </div>
-            <CardTitle className="text-3xl">Private Vault is Locked</CardTitle>
+            <CardTitle className="text-3xl">Private Notes are Locked</CardTitle>
             <CardDescription>
-              {config.item_count} encrypted record(s) stored. Enter your Vault Master Passphrase to decrypt locally.
+              {config.item_count} encrypted note(s) stored. Enter your passphrase to decrypt locally.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -538,7 +538,7 @@ export function VaultPage() {
                 </div>
                 <Button type="submit" className="w-full" disabled={unlockBusy}>
                   <Unlock className="h-4 w-4" />
-                  {unlockBusy ? "Decrypting…" : "Unlock Vault"}
+                  {unlockBusy ? "Decrypting…" : "Unlock Notes"}
                 </Button>
                 <div className="flex items-center justify-between text-xs pt-1">
                   <button type="button" onClick={() => setRecoveryMode(true)} className="text-accent hover:underline cursor-pointer">
@@ -638,7 +638,7 @@ export function VaultPage() {
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <div className="flex items-center gap-2.5">
-            <h2 className="font-display text-3xl font-semibold text-foreground">Private Vault</h2>
+            <h2 className="font-display text-3xl font-semibold text-foreground">Private Notes</h2>
             <Badge variant="success">
               <ShieldCheck className="h-3 w-3" />
               Zero-Knowledge Unlocked
@@ -817,7 +817,7 @@ export function VaultPage() {
                       {revealed ? item.payload.recovery_codes : "Recovery codes attached — click note to view"}
                     </p>
                   )}
-                  <p className="text-[11px] text-subtle pt-1">Click to open full note preview →</p>
+                  <p className="text-[11px] text-subtle pt-1">Open note preview →</p>
                 </CardContent>
               </Card>
             );

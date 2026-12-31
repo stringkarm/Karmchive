@@ -13,6 +13,7 @@ import {
   MailOpen,
   MapPin,
   Settings,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Users,
@@ -25,11 +26,13 @@ export interface NavItem {
   icon: LucideIcon;
   phase?: string;
   description?: string;
+  adminOnly?: boolean;
 }
 
 export interface NavGroup {
   title: string;
   items: NavItem[];
+  adminOnly?: boolean;
 }
 
 export const NAV_GROUPS: NavGroup[] = [
@@ -58,7 +61,7 @@ export const NAV_GROUPS: NavGroup[] = [
     items: [
       { path: "/letters", label: "Letters to Future Me", icon: MailOpen },
       { path: "/recap", label: "KARMCHIVE Recap", icon: Sparkles },
-      { path: "/vault", label: "Private Vault", icon: Lock },
+      { path: "/vault", label: "Private Notes", icon: Lock },
     ],
   },
   {
@@ -69,6 +72,11 @@ export const NAV_GROUPS: NavGroup[] = [
       { path: "/trash", label: "Trash", icon: Trash2 },
       { path: "/settings", label: "Settings", icon: Settings },
     ],
+  },
+  {
+    title: "Administration",
+    adminOnly: true,
+    items: [{ path: "/admin", label: "Admin Console", icon: ShieldCheck, adminOnly: true }],
   },
 ];
 
