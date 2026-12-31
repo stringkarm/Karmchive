@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
   BookOpen,
@@ -6,7 +6,6 @@ import {
   CalendarPlus,
   ChevronLeft,
   ChevronRight,
-  Film,
   Image as ImageIcon,
   Pencil,
   Repeat,
@@ -81,6 +80,11 @@ export function CalendarPage() {
   const [dayModalOpen, setDayModalOpen] = useState(() => searchParams.get("open") === "1");
   const [viewerItems, setViewerItems] = useState<MediaItem[]>([]);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const monthSectionRefs = useRef<(HTMLElement | null)[]>([]);
+  const hasInitialScrolledRef = useRef(false);
+  const [visibleMonth, setVisibleMonth] = useState(() => cursorDate.getMonth());
+  const [scrollTick, setScrollTick] = useState(0);
 
   const {
     items: pendingUploads,
@@ -111,10 +115,10 @@ export function CalendarPage() {
 
   const summaryRange = useMemo(() => {
     const y = cursorDate.getFullYear();
-    const m = cursorDate.getMonth();
-    if (view === "year") {
+    if (view === "year" || view === "month") {
       return { start: `${y}-01-01`, end: `${y}-12-31` };
     }
+    const m = cursorDate.getMonth();
     const start = new Date(y, m, 1);
     start.setDate(start.getDate() - 7);
     const end = new Date(y, m + 1, 0);
@@ -182,7 +186,11 @@ export function CalendarPage() {
   const selectDate = (iso: string) => {
     setSelectedDate(iso);
     const parsed = new Date(`${iso}T12:00:00`);
-    if (!Number.isNaN(parsed.getTime())) setCursorDate(parsed);
+    if (!Number.isNaN(parsed.getTime())) {
+      setCursorDate(parsed);
+      setVisibleMonth(parsed.getMonth());
+      setScrollTick((t) => t + 1);
+    }
   };
 
   const navigatePeriod = (delta: number) => {
@@ -192,6 +200,8 @@ export function CalendarPage() {
     else if (view === "week") next.setDate(next.getDate() + delta * 7);
     else next.setDate(next.getDate() + delta);
     setCursorDate(next);
+    setVisibleMonth(next.getMonth());
+    if (view === "month") setScrollTick((t) => t + 1);
     if (view === "day" || view === "week") setSelectedDate(toIso(next));
   };
 
@@ -206,25 +216,50 @@ export function CalendarPage() {
     }
   };
 
-  const monthCells = useMemo(() => {
-    const y = cursorDate.getFullYear();
-    const m = cursorDate.getMonth();
-    const firstDow = new Date(y, m, 1).getDay();
-    const daysInMonth = new Date(y, m + 1, 0).getDate();
-    const cells: { iso: string; day: number; inMonth: boolean }[] = [];
-    for (let i = firstDow - 1; i >= 0; i--) {
-      const d = new Date(y, m, -i);
-      cells.push({ iso: toIso(d), day: d.getDate(), inMonth: false });
+  const activeYear = cursorDate.getFullYear();
+
+  const yearMonths = useMemo(() => {
+    return MONTHS.map((name, mIdx) => {
+      const firstDow = new Date(activeYear, mIdx, 1).getDay();
+      const daysInMonth = new Date(activeYear, mIdx + 1, 0).getDate();
+      const blanks = Array.from({ length: firstDow }, (_, i) => i);
+      const days = Array.from({ length: daysInMonth }, (_, i) => {
+        const d = i + 1;
+        return { iso: toIso(new Date(activeYear, mIdx, d)), day: d };
+      });
+      return { index: mIdx, name, blanks, days };
+    });
+  }, [activeYear]);
+
+  // Scroll the active month section into view on mount or explicit navigation.
+  useEffect(() => {
+    if (view !== "month") return;
+    const container = scrollContainerRef.current;
+    const target = monthSectionRefs.current[cursorDate.getMonth()];
+    if (!container || !target) return;
+    const top = Math.max(0, target.offsetTop - 44);
+    container.scrollTo({
+      top,
+      behavior: hasInitialScrolledRef.current ? "smooth" : "auto",
+    });
+    hasInitialScrolledRef.current = true;
+    setVisibleMonth(cursorDate.getMonth());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, activeYear, scrollTick]);
+
+  const handleCalendarScroll = () => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const anchor = container.scrollTop + 72;
+    let current = 0;
+    for (let i = 0; i < monthSectionRefs.current.length; i += 1) {
+      const el = monthSectionRefs.current[i];
+      if (el && el.offsetTop <= anchor) {
+        current = i;
+      }
     }
-    for (let d = 1; d <= daysInMonth; d++) {
-      cells.push({ iso: toIso(new Date(y, m, d)), day: d, inMonth: true });
-    }
-    while (cells.length % 7 !== 0) {
-      const d = new Date(y, m + 1, cells.length - (firstDow + daysInMonth) + 1);
-      cells.push({ iso: toIso(d), day: d.getDate(), inMonth: false });
-    }
-    return cells;
-  }, [cursorDate]);
+    setVisibleMonth((prev) => (prev === current ? prev : current));
+  };
 
   const weekDays = useMemo(() => {
     const base = new Date(`${selectedDate}T12:00:00`);
@@ -286,11 +321,13 @@ export function CalendarPage() {
           </Button>
 
           <select
-            value={cursorDate.getMonth()}
+            value={view === "month" ? visibleMonth : cursorDate.getMonth()}
             onChange={(e) => {
               const next = new Date(cursorDate);
               next.setMonth(Number(e.target.value));
               setCursorDate(next);
+              setVisibleMonth(next.getMonth());
+              setScrollTick((t) => t + 1);
             }}
             className="h-9 rounded-lg border border-border bg-surface px-2.5 text-sm text-foreground"
           >
@@ -307,6 +344,7 @@ export function CalendarPage() {
               const next = new Date(cursorDate);
               next.setFullYear(Number(e.target.value));
               setCursorDate(next);
+              setScrollTick((t) => t + 1);
             }}
             className="h-9 rounded-lg border border-border bg-surface px-2.5 text-sm text-foreground"
           >
@@ -348,95 +386,169 @@ export function CalendarPage() {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div className={cn(view === "day" ? "lg:col-span-4" : "lg:col-span-8")}>
           {view === "month" && (
-            <div className="rounded-2xl card-surface p-3 sm:p-5">
-              <div className="grid grid-cols-7 mb-3">
-                {WEEKDAYS.map((d) => (
-                  <div key={d} className="py-1.5 text-center text-[11px] font-semibold uppercase tracking-widest text-subtle">
-                    {d}
-                  </div>
-                ))}
-              </div>
-              <div className="grid grid-cols-7 gap-y-4 sm:gap-y-5 gap-x-1 sm:gap-x-2">
-                {monthCells.map((cell) => {
-                  const summary = summaryDays[cell.iso];
-                  const isToday = cell.iso === todayIso;
-                  const isSelected = cell.iso === selectedDate;
-                  const mediaCount = (summary?.photos_count || 0) + (summary?.videos_count || 0);
-                  const hasPhoto = Boolean(summary?.sample_thumbnail_url);
-                  const hasOther = Boolean(summary && (summary.journals_count > 0 || summary.events_count > 0));
-                  return (
-                    <button
-                      key={cell.iso}
-                      type="button"
-                      onClick={() => {
-                        selectDate(cell.iso);
-                        setDayModalOpen(true);
-                      }}
-                      className={cn(
-                        "group flex flex-col items-center gap-1.5 focus:outline-none cursor-pointer",
-                        !cell.inMonth && "opacity-35"
-                      )}
-                      aria-label={`${cell.iso}${mediaCount ? `, ${mediaCount} photo(s)/video(s)` : ""}`}
+            <div className="rounded-2xl card-surface overflow-hidden">
+              <div
+                ref={scrollContainerRef}
+                onScroll={handleCalendarScroll}
+                className="relative max-h-[70dvh] lg:max-h-[74vh] overflow-y-auto overscroll-contain scroll-smooth"
+              >
+                {/* Sticky weekday header */}
+                <div className="sticky top-0 z-20 grid grid-cols-7 bg-surface/95 backdrop-blur-md border-b border-border/70 px-3 sm:px-5 py-2.5">
+                  {WEEKDAYS.map((d) => (
+                    <div
+                      key={d}
+                      className="text-center text-[11px] font-semibold uppercase tracking-widest text-subtle"
                     >
-                      <div
-                        className={cn(
-                          "relative flex h-11 w-11 sm:h-15 sm:w-15 items-center justify-center rounded-full overflow-hidden transition-transform duration-200 group-hover:scale-105",
-                          hasPhoto
-                            ? cn(
-                                "ring-2 ring-offset-2 ring-offset-surface bg-surface-muted",
-                                isSelected ? "ring-foreground" : "ring-foreground/75"
-                              )
-                            : isToday
-                              ? "bg-accent text-accent-fg font-semibold shadow-sm"
-                              : isSelected
-                                ? "ring-2 ring-foreground bg-accent-soft text-foreground font-semibold"
-                                : hasOther
-                                  ? "border-2 border-foreground/50 bg-surface-muted/70 text-foreground font-medium"
-                                  : "border border-border/80 bg-surface-muted/35 text-foreground/85 group-hover:bg-surface-muted"
-                        )}
-                      >
-                        {hasPhoto ? (
-                          <>
-                            <img
-                              src={summary!.sample_thumbnail_url!}
-                              alt=""
-                              className="h-full w-full object-cover"
-                            />
-                            <div className="absolute inset-0 bg-black/20 group-hover:bg-black/10 transition-colors" />
-                            <span className="relative z-10 text-xs sm:text-sm font-bold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.85)]">
-                              {cell.day}
-                            </span>
-                          </>
-                        ) : (
-                          <span className="text-xs sm:text-sm font-medium">{cell.day}</span>
-                        )}
-                      </div>
+                      {d}
+                    </div>
+                  ))}
+                </div>
 
-                      <div className="flex items-center justify-center gap-1 min-h-[14px]">
-                        {mediaCount > 1 && (
-                          <span className="rounded-full bg-foreground px-1.5 py-0 text-[9px] font-semibold leading-tight text-background">
-                            {mediaCount}
-                          </span>
-                        )}
-                        {summary?.journals_count ? (
-                          <span className="h-1.5 w-1.5 rounded-full bg-foreground/65" title="Journal" />
-                        ) : null}
-                        {summary?.events_count ? (
-                          <span className="h-1.5 w-1.5 rounded-full border border-foreground" title="Event" />
-                        ) : null}
+                <div className="px-3 sm:px-5 py-4 space-y-8">
+                  <div className="flex justify-center">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        const next = new Date(activeYear - 1, 11, 1);
+                        setCursorDate(next);
+                        setVisibleMonth(11);
+                        setScrollTick((t) => t + 1);
+                      }}
+                    >
+                      <ChevronLeft className="h-3.5 w-3.5" />
+                      View {activeYear - 1}
+                    </Button>
+                  </div>
+
+                  {yearMonths.map((month) => (
+                    <section
+                      key={`${activeYear}-${month.index}`}
+                      data-month={month.index}
+                      ref={(el) => {
+                        monthSectionRefs.current[month.index] = el;
+                      }}
+                      className="scroll-mt-12"
+                    >
+                      <div className="flex items-baseline justify-between mb-3.5 px-1">
+                        <h3 className="font-display text-2xl sm:text-3xl font-semibold text-foreground">
+                          {month.name}
+                        </h3>
+                        <span className="text-xs text-subtle font-medium">{activeYear}</span>
                       </div>
-                    </button>
-                  );
-                })}
+                      <div className="grid grid-cols-7 gap-y-4 sm:gap-y-5 gap-x-1 sm:gap-x-2">
+                        {month.blanks.map((b) => (
+                          <div key={`blank-${month.index}-${b}`} />
+                        ))}
+                        {month.days.map((cell) => {
+                          const summary = summaryDays[cell.iso];
+                          const isToday = cell.iso === todayIso;
+                          const isSelected = cell.iso === selectedDate;
+                          const mediaCount =
+                            (summary?.photos_count || 0) + (summary?.videos_count || 0);
+                          const hasPhoto = Boolean(summary?.sample_thumbnail_url);
+                          const hasOther = Boolean(
+                            summary && (summary.journals_count > 0 || summary.events_count > 0)
+                          );
+                          return (
+                            <button
+                              key={cell.iso}
+                              type="button"
+                              onClick={() => {
+                                selectDate(cell.iso);
+                                setDayModalOpen(true);
+                              }}
+                              className="group flex flex-col items-center gap-1.5 focus:outline-none cursor-pointer"
+                              aria-label={`${cell.iso}${mediaCount ? `, ${mediaCount} photo(s)/video(s)` : ""}`}
+                            >
+                              <div
+                                className={cn(
+                                  "relative flex h-11 w-11 sm:h-15 sm:w-15 items-center justify-center rounded-full overflow-hidden transition-transform duration-200 group-hover:scale-105",
+                                  hasPhoto
+                                    ? cn(
+                                        "ring-2 ring-offset-2 ring-offset-surface bg-surface-muted",
+                                        isSelected ? "ring-foreground" : "ring-foreground/75"
+                                      )
+                                    : isToday
+                                      ? "bg-accent text-accent-fg font-semibold shadow-sm"
+                                      : isSelected
+                                        ? "ring-2 ring-foreground bg-accent-soft text-foreground font-semibold"
+                                        : hasOther
+                                          ? "border-2 border-foreground/50 bg-surface-muted/70 text-foreground font-medium"
+                                          : "border border-border/80 bg-surface-muted/35 text-foreground/85 group-hover:bg-surface-muted"
+                                )}
+                              >
+                                {hasPhoto ? (
+                                  <>
+                                    <img
+                                      src={summary!.sample_thumbnail_url!}
+                                      alt=""
+                                      loading="lazy"
+                                      className="h-full w-full object-cover"
+                                    />
+                                    <div className="absolute inset-0 bg-black/20 group-hover:bg-black/10 transition-colors" />
+                                    <span className="relative z-10 text-xs sm:text-sm font-bold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.85)]">
+                                      {cell.day}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span className="text-xs sm:text-sm font-medium">{cell.day}</span>
+                                )}
+                              </div>
+
+                              <div className="flex items-center justify-center gap-1 min-h-[14px]">
+                                {mediaCount > 1 && (
+                                  <span className="rounded-full bg-foreground px-1.5 py-0 text-[9px] font-semibold leading-tight text-background">
+                                    {mediaCount}
+                                  </span>
+                                )}
+                                {summary?.journals_count ? (
+                                  <span
+                                    className="h-1.5 w-1.5 rounded-full bg-foreground/65"
+                                    title="Journal"
+                                  />
+                                ) : null}
+                                {summary?.events_count ? (
+                                  <span
+                                    className="h-1.5 w-1.5 rounded-full border border-foreground"
+                                    title="Event"
+                                  />
+                                ) : null}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  ))}
+
+                  <div className="flex justify-center pt-2 pb-1">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        const next = new Date(activeYear + 1, 0, 1);
+                        setCursorDate(next);
+                        setVisibleMonth(0);
+                        setScrollTick((t) => t + 1);
+                      }}
+                    >
+                      View {activeYear + 1}
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                </div>
               </div>
-              <p className="mt-4 pt-3 border-t border-border/60 text-center text-[11px] text-subtle">
-                Every date circle shows your most recent photo from that day. Click any circle to view all photos &amp; memories.
+              <p className="px-4 py-2.5 border-t border-border/60 text-center text-[11px] text-subtle">
+                Scroll through months smoothly. Every circle shows your most recent photo — tap any date to open all memories.
               </p>
             </div>
           )}
 
           {view === "week" && (
-            <div className="grid grid-cols-1 sm:grid-cols-7 gap-2.5">
+            <div className="flex overflow-x-auto snap-x snap-mandatory gap-2.5 pb-2 sm:grid sm:grid-cols-7 sm:overflow-visible sm:pb-0">
               {weekDays.map((w) => {
                 const summary = summaryDays[w.iso];
                 const isSelected = w.iso === selectedDate;
@@ -446,7 +558,7 @@ export function CalendarPage() {
                     type="button"
                     onClick={() => selectDate(w.iso)}
                     className={cn(
-                      "rounded-xl card-surface p-3.5 text-left flex flex-col gap-2 cursor-pointer transition-all min-h-[140px]",
+                      "rounded-xl card-surface p-3.5 text-left flex flex-col gap-2 cursor-pointer transition-all min-h-[140px] min-w-[145px] shrink-0 snap-start sm:min-w-0 sm:shrink",
                       isSelected && "ring-2 ring-accent bg-accent-soft/40"
                     )}
                   >
@@ -562,7 +674,7 @@ export function CalendarPage() {
         </div>
 
         {/* Right Day Memory Details */}
-        <Card className={cn(view === "day" ? "lg:col-span-8" : "lg:col-span-4", "h-fit")}>
+        <Card className={cn(view === "day" ? "lg:col-span-8" : "lg:col-span-4", "h-fit lg:sticky lg:top-20")}>
           <CardHeader className="flex-row items-start justify-between gap-2">
             <div>
               <CardTitle className="text-2xl">
@@ -678,10 +790,16 @@ export function CalendarPage() {
                         >
                           {m.thumbnail_url ? (
                             <img src={m.thumbnail_url} alt="" className="w-full h-full object-cover" />
+                          ) : m.media_type === "video" ? (
+                            <video
+                              src={`${m.original_url}#t=0.1`}
+                              muted
+                              playsInline
+                              preload="metadata"
+                              className="w-full h-full object-cover bg-black pointer-events-none"
+                            />
                           ) : (
-                            <div className="w-full h-full flex items-center justify-center text-accent">
-                              {m.media_type === "video" ? <Film className="h-5 w-5" /> : <ImageIcon className="h-5 w-5" />}
-                            </div>
+                            <img src={m.preview_url || m.original_url} alt="" className="w-full h-full object-cover" />
                           )}
                         </button>
                       ))}
