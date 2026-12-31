@@ -276,3 +276,29 @@ def test_direct_upload_init_complete_and_ownership(client: TestClient) -> None:
     v_item = done_vid.json()
     assert v_item["media_type"] == "video"
     assert v_item["thumbnail_url"] is not None
+
+    # Owner completes photo upload via fast client-thumbnail path (poster + width/height).
+    fast_id = str(uuid.uuid4())
+    fast_key = f"{uid1}/media/{fast_id}.png"
+    fast_png = _make_png(1200, 900, (30, 30, 30))
+    get_storage_provider().put_object("originals", fast_key, fast_png, "image/png")
+    done_fast = client.post(
+        "/api/v1/media/direct/complete",
+        data={
+            "media_id": fast_id,
+            "storage_key": fast_key,
+            "original_filename": "fast_phone.png",
+            "mime_type": "image/png",
+            "width": "1200",
+            "height": "900",
+        },
+        files={"poster": ("thumb.jpg", _make_png(300, 225, (60, 60, 60)), "image/png")},
+        headers=h1,
+    )
+    assert done_fast.status_code == 201, done_fast.text
+    f_item = done_fast.json()
+    assert f_item["media_type"] == "photo"
+    assert f_item["width"] == 1200
+    assert f_item["height"] == 900
+    assert f_item["thumbnail_url"] is not None
+    assert client.get(f_item["thumbnail_url"]).headers["content-type"] == "image/webp"

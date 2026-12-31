@@ -16,6 +16,8 @@ import {
 import { toast } from "sonner";
 import { MediaUploadModal } from "@/components/archive/MediaUploadModal";
 import { MediaViewerModal } from "@/components/archive/MediaViewerModal";
+import { PendingUploadCard } from "@/components/archive/PendingUploadCard";
+import { useUploadQueue } from "@/contexts/UploadQueueContext";
 import { EventFormModal } from "@/components/memories/EventFormModal";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -80,6 +82,17 @@ export function CalendarPage() {
   const [viewerItems, setViewerItems] = useState<MediaItem[]>([]);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
 
+  const {
+    items: pendingUploads,
+    retryUpload,
+    dismissUpload,
+    subscribeUploaded,
+  } = useUploadQueue();
+  const dayPending = useMemo(
+    () => pendingUploads.filter((p) => p.takenDate === selectedDate),
+    [pendingUploads, selectedDate]
+  );
+
   useEffect(() => {
     if (searchParams.get("open") === "1") {
       setDayModalOpen(true);
@@ -119,6 +132,23 @@ export function CalendarPage() {
       setSummaryDays({});
     }
   }, [summaryRange]);
+
+  useEffect(() => {
+    return subscribeUploaded(({ item, takenDate }) => {
+      if (takenDate === selectedDate) {
+        setDayDetail((prev) => {
+          if (!prev) return prev;
+          if (item.media_type === "video") {
+            if (prev.videos.some((v) => v.id === item.id)) return prev;
+            return { ...prev, videos: [item, ...prev.videos] };
+          }
+          if (prev.photos.some((p) => p.id === item.id)) return prev;
+          return { ...prev, photos: [item, ...prev.photos] };
+        });
+      }
+      void loadSummary();
+    });
+  }, [selectedDate, subscribeUploaded, loadSummary]);
 
   const loadDayDetail = useCallback(async (iso: string) => {
     setLoadingDay(true);
@@ -728,9 +758,9 @@ export function CalendarPage() {
               </Button>
             </div>
 
-            {loadingDay ? (
+            {loadingDay && dayPending.length === 0 ? (
               <p className="py-10 text-center text-sm text-muted">Loading memories…</p>
-            ) : dayMedia.length === 0 && (!dayDetail || (dayDetail.journals.length === 0 && dayDetail.events.length === 0)) ? (
+            ) : dayMedia.length === 0 && dayPending.length === 0 && (!dayDetail || (dayDetail.journals.length === 0 && dayDetail.events.length === 0)) ? (
               <EmptyState
                 icon={<ImageIcon className="h-5 w-5" />}
                 title="No photos or memories on this date yet"
@@ -738,8 +768,16 @@ export function CalendarPage() {
               />
             ) : (
               <>
-                {dayMedia.length > 0 && (
+                {(dayMedia.length > 0 || dayPending.length > 0) && (
                   <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
+                    {dayPending.map((p) => (
+                      <PendingUploadCard
+                        key={p.tempId}
+                        item={p}
+                        onRetry={retryUpload}
+                        onDismiss={dismissUpload}
+                      />
+                    ))}
                     {dayMedia.map((m, idx) => (
                       <button
                         key={m.id}

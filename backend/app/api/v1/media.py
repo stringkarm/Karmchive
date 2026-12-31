@@ -330,24 +330,26 @@ async def complete_direct_upload(
     final_width = width
     final_height = height
 
-    if media_type == "photo" and orig_size <= 20 * 1024 * 1024:
-        try:
-            raw_bytes, _ = storage.get_object("originals", cleaned_key)
-            prepared = inspect_and_prepare_media(
-                filename=f"photo.{ext}",
-                raw_bytes=raw_bytes,
-                poster_bytes=poster_bytes,
-            )
-            thumb_bytes = prepared["thumb_bytes"]
-            preview_bytes = prepared["preview_bytes"]
-            exif_taken_at = prepared["exif_taken_at"]
-            final_width = prepared["width"] or final_width
-            final_height = prepared["height"] or final_height
-        except HTTPException:
-            # If HEIC/format cannot be decoded server-side, fall back to optional client poster.
+    if media_type == "photo":
+        if poster_bytes:
+            # Fast path: client already generated a 600px thumbnail & dimensions on device.
+            # Avoid downloading the multi-MB original back from cloud storage.
             thumb_bytes = build_poster_thumbnail(poster_bytes)
-        except Exception:
-            thumb_bytes = build_poster_thumbnail(poster_bytes)
+        elif orig_size <= 20 * 1024 * 1024:
+            try:
+                raw_bytes, _ = storage.get_object("originals", cleaned_key)
+                prepared = inspect_and_prepare_media(
+                    filename=f"photo.{ext}",
+                    raw_bytes=raw_bytes,
+                    poster_bytes=None,
+                )
+                thumb_bytes = prepared["thumb_bytes"]
+                preview_bytes = prepared["preview_bytes"]
+                exif_taken_at = prepared["exif_taken_at"]
+                final_width = prepared["width"] or final_width
+                final_height = prepared["height"] or final_height
+            except (HTTPException, Exception):
+                thumb_bytes = None
     else:
         thumb_bytes = build_poster_thumbnail(poster_bytes)
 

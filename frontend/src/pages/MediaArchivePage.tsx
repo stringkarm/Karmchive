@@ -20,6 +20,8 @@ import {
 import { toast } from "sonner";
 import { MediaUploadModal } from "@/components/archive/MediaUploadModal";
 import { MediaViewerModal } from "@/components/archive/MediaViewerModal";
+import { PendingUploadCard } from "@/components/archive/PendingUploadCard";
+import { useUploadQueue } from "@/contexts/UploadQueueContext";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -61,6 +63,28 @@ export function MediaArchivePage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [albumPickerOpen, setAlbumPickerOpen] = useState(false);
   const [downloadingZip, setDownloadingZip] = useState(false);
+
+  const {
+    items: pendingUploads,
+    retryUpload,
+    dismissUpload,
+    subscribeUploaded,
+  } = useUploadQueue();
+
+  const visiblePending = useMemo(() => {
+    return pendingUploads.filter((p) => {
+      if (mediaType === "photo" && p.isVideo) return false;
+      if (mediaType === "video" && !p.isVideo) return false;
+      return true;
+    });
+  }, [pendingUploads, mediaType]);
+
+  // Swap completed uploads into the gallery immediately without flashing a skeleton!
+  useEffect(() => {
+    return subscribeUploaded(({ item }) => {
+      setItems((prev) => (prev.some((x) => x.id === item.id) ? prev : [item, ...prev]));
+    });
+  }, [subscribeUploaded]);
 
   useEffect(() => {
     const up = searchParams.get("upload");
@@ -502,13 +526,13 @@ export function MediaArchivePage() {
             ))}
           </div>
         )
-      ) : loading ? (
+      ) : loading && visiblePending.length === 0 ? (
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
           {[...Array(10)].map((_, i) => (
             <div key={i} className="aspect-square rounded-xl bg-surface-muted animate-pulse border border-border" />
           ))}
         </div>
-      ) : items.length === 0 ? (
+      ) : items.length === 0 && visiblePending.length === 0 ? (
         <EmptyState
           icon={<ImageIcon className="h-6 w-6" />}
           title="Your media archive is waiting"
@@ -528,10 +552,39 @@ export function MediaArchivePage() {
         />
       ) : viewMode === "masonry" ? (
         <div className="columns-2 sm:columns-3 lg:columns-4 xl:columns-5 gap-3">
+          {visiblePending.map((p) => (
+            <PendingUploadCard
+              key={p.tempId}
+              item={p}
+              isMasonry
+              onRetry={retryUpload}
+              onDismiss={dismissUpload}
+            />
+          ))}
           {items.map((item) => renderCard(item, true))}
         </div>
       ) : viewMode === "timeline" ? (
         <div className="space-y-8">
+          {visiblePending.length > 0 && (
+            <div className="space-y-3">
+              <h3 className="font-display text-2xl font-semibold text-foreground border-b border-border pb-1.5">
+                Just Added
+                <span className="ml-2 text-xs font-sans font-normal text-subtle">
+                  {visiblePending.length} syncing
+                </span>
+              </h3>
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
+                {visiblePending.map((p) => (
+                  <PendingUploadCard
+                    key={p.tempId}
+                    item={p}
+                    onRetry={retryUpload}
+                    onDismiss={dismissUpload}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
           {timelineGroups.map((group) => (
             <div key={group.label} className="space-y-3">
               <h3 className="font-display text-2xl font-semibold text-foreground border-b border-border pb-1.5">
@@ -548,6 +601,14 @@ export function MediaArchivePage() {
         </div>
       ) : (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
+          {visiblePending.map((p) => (
+            <PendingUploadCard
+              key={p.tempId}
+              item={p}
+              onRetry={retryUpload}
+              onDismiss={dismissUpload}
+            />
+          ))}
           {items.map((item) => renderCard(item))}
         </div>
       )}

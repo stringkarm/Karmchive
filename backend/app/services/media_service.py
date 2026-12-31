@@ -295,12 +295,12 @@ def inspect_and_prepare_media(
 
 
 def build_poster_thumbnail(poster_bytes: bytes | None) -> bytes | None:
-    """Convert an optional client-captured poster/preview image into a 480px WebP thumbnail."""
+    """Convert an optional client-captured poster/preview image into a 600px WebP thumbnail."""
     if not poster_bytes:
         return None
     try:
         with Image.open(io.BytesIO(poster_bytes)) as poster_img:
-            return _build_webp_variant(ImageOps.exif_transpose(poster_img), 480, 82)
+            return _build_webp_variant(ImageOps.exif_transpose(poster_img), 600, 84)
     except (UnidentifiedImageError, OSError):
         return None
 

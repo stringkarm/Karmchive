@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
-import { Download, LogOut, Menu, Moon, PanelLeftClose, PanelLeftOpen, Search, Settings, Smartphone, Sun, WifiOff, X } from "lucide-react";
+import { AlertCircle, Download, Loader2, LogOut, Menu, Moon, PanelLeftClose, PanelLeftOpen, RefreshCw, Search, Settings, Smartphone, Sun, WifiOff, X } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { GlobalSearchModal } from "@/components/archive/GlobalSearchModal";
 import { KarmchiveLogo } from "@/components/brand/KarmchiveLogo";
@@ -10,6 +10,7 @@ import { UserAvatar } from "@/components/ui/empty-and-avatar";
 import { useAuth } from "@/contexts/AuthContext";
 import { usePwaInstall } from "@/contexts/PwaInstallContext";
 import { useTheme } from "@/contexts/ThemeContext";
+import { useUploadQueue } from "@/contexts/UploadQueueContext";
 import { ALL_NAV_ITEMS, NAV_GROUPS } from "@/lib/navigation";
 import { cn } from "@/lib/utils";
 import { apiRequest } from "@/lib/api";
@@ -18,6 +19,12 @@ export function AppShell({ children }: { children: ReactNode }) {
   const { user, avatarBlobUrl, logout, updateUserState } = useAuth();
   const { isStandalone, canPromptNative, bannerDismissed, dismissBanner, triggerInstall } =
     usePwaInstall();
+  const {
+    items: pendingUploads,
+    activeCount: activeUploads,
+    errorCount: failedUploads,
+    retryAllFailed,
+  } = useUploadQueue();
   const { resolvedTheme, setTheme } = useTheme();
   const navigate = useNavigate();
   const location = useLocation();
@@ -421,6 +428,33 @@ export function AppShell({ children }: { children: ReactNode }) {
           </>
         )}
       </AnimatePresence>
+      {/* Non-blocking Background Sync Pill */}
+      {pendingUploads.length > 0 && (
+        <div className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] lg:bottom-5 left-4 z-30 flex items-center gap-2 rounded-full border border-border bg-surface/95 backdrop-blur-md px-3.5 py-2 text-xs font-medium text-foreground shadow-lg">
+          {activeUploads > 0 ? (
+            <>
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-accent shrink-0" />
+              <span>
+                Saving {activeUploads} {activeUploads === 1 ? "memory" : "memories"}…
+              </span>
+            </>
+          ) : (
+            <>
+              <AlertCircle className="h-3.5 w-3.5 text-danger shrink-0" />
+              <span>{failedUploads} failed</span>
+              <button
+                type="button"
+                onClick={retryAllFailed}
+                className="ml-1 inline-flex items-center gap-1 rounded-full bg-accent px-2.5 py-0.5 text-[11px] font-semibold text-accent-fg cursor-pointer"
+              >
+                <RefreshCw className="h-3 w-3" />
+                Retry
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
       <GlobalSearchModal open={searchOpen} onOpenChange={setSearchOpen} />
     </div>
   );

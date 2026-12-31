@@ -6,6 +6,7 @@ import { InstallAppModal } from "@/components/pwa/InstallAppModal";
 import { AuthProvider, useAuth } from "@/contexts/AuthContext";
 import { PwaInstallProvider } from "@/contexts/PwaInstallContext";
 import { ThemeProvider } from "@/contexts/ThemeContext";
+import { UploadQueueProvider } from "@/contexts/UploadQueueContext";
 import { ALL_NAV_ITEMS } from "@/lib/navigation";
 import { AlbumDetailPage } from "@/pages/AlbumDetailPage";
 import { AlbumsPage } from "@/pages/AlbumsPage";
@@ -276,17 +277,19 @@ export default function App() {
   return (
     <ThemeProvider>
       <AuthProvider>
-        <PwaInstallProvider>
-          <BrowserRouter>
-            <AppRoutes />
-            <InstallAppModal />
-            <Toaster
-              richColors
-              position="bottom-right"
-              toastOptions={{ className: "mb-[calc(4.5rem+env(safe-area-inset-bottom))] lg:mb-0" }}
-            />
-          </BrowserRouter>
-        </PwaInstallProvider>
+        <UploadQueueProvider>
+          <PwaInstallProvider>
+            <BrowserRouter>
+              <AppRoutes />
+              <InstallAppModal />
+              <Toaster
+                richColors
+                position="bottom-right"
+                toastOptions={{ className: "mb-[calc(4.5rem+env(safe-area-inset-bottom))] lg:mb-0" }}
+              />
+            </BrowserRouter>
+          </PwaInstallProvider>
+        </UploadQueueProvider>
       </AuthProvider>
     </ThemeProvider>
   );

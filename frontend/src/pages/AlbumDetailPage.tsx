@@ -23,6 +23,8 @@ import { AlbumFormModal } from "@/components/archive/AlbumFormModal";
 import { AlbumShareModal } from "@/components/archive/AlbumShareModal";
 import { MediaUploadModal } from "@/components/archive/MediaUploadModal";
 import { MediaViewerModal } from "@/components/archive/MediaViewerModal";
+import { PendingUploadCard } from "@/components/archive/PendingUploadCard";
+import { useUploadQueue } from "@/contexts/UploadQueueContext";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -54,6 +56,30 @@ export function AlbumDetailPage() {
   const [draftOrder, setDraftOrder] = useState<MediaItem[]>([]);
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const [startSlideshow, setStartSlideshow] = useState(false);
+
+  const {
+    items: pendingUploads,
+    retryUpload,
+    dismissUpload,
+    subscribeUploaded,
+  } = useUploadQueue();
+  const albumPending = pendingUploads.filter((p) => p.albumId === albumId);
+
+  useEffect(() => {
+    return subscribeUploaded(({ item, albumId: targetAlbumId }) => {
+      if (targetAlbumId !== albumId) return;
+      setAlbum((prev) => {
+        if (!prev) return prev;
+        if (prev.media.some((m) => m.id === item.id)) return prev;
+        return {
+          ...prev,
+          media_count: prev.media_count + 1,
+          media: [...prev.media, item],
+        };
+      });
+      setDraftOrder((prev) => (prev.some((m) => m.id === item.id) ? prev : [...prev, item]));
+    });
+  }, [albumId, subscribeUploaded]);
 
   const loadAlbum = useCallback(async () => {
     if (!albumId) return;
@@ -256,7 +282,7 @@ export function AlbumDetailPage() {
       </div>
 
       {/* Media Grid */}
-      {displayList.length === 0 ? (
+      {displayList.length === 0 && albumPending.length === 0 ? (
         <EmptyState
           icon={<ImageIcon className="h-6 w-6" />}
           title="This album is empty"
@@ -271,6 +297,15 @@ export function AlbumDetailPage() {
         />
       ) : (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
+          {!reorderMode &&
+            albumPending.map((p) => (
+              <PendingUploadCard
+                key={p.tempId}
+                item={p}
+                onRetry={retryUpload}
+                onDismiss={dismissUpload}
+              />
+            ))}
           {displayList.map((item, idx) => (
             <div
               key={item.id}
